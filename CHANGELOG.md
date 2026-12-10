@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 ### Added
 
 - Waiting for new messages ([ADR 0005](docs/adr/0005-watching-for-new-messages.md)), so an agent can wait for a
@@ -231,6 +233,7 @@ against Rocket.Chat 8.9.0.
   that Rocket.Chat hides without reporting them (`Message_KeepHistory` on, `Message_ShowDeletedStatus` off) stay in
   the local index until `rc-mcp sync <room> --full`; this limitation is documented in the README and SECURITY.md.
 
-[Unreleased]: https://github.com/alien2003/rocketchat-e2ee-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/alien2003/rocketchat-e2ee-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/alien2003/rocketchat-e2ee-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/alien2003/rocketchat-e2ee-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/alien2003/rocketchat-e2ee-mcp/releases/tag/v0.1.0

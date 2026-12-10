@@ -26,6 +26,12 @@ export function forCli(text: string): string {
     )
     .replace(/call sync again to continue\./g, 'run `rc-mcp sync` again to continue.')
     .replace(/run sync to extend coverage\./g, 'run `rc-mcp sync` to extend coverage.')
+    .replace(/Provide file_id or message_id\./g, 'Provide a file_id or --message <id>.')
+    .replace(/thread_id must be a message id or a thread URL\./g, '--thread must be a message id or a thread URL.')
+    .replace(
+      /message_id must be a message id or a Rocket\.Chat message URL\./g,
+      '--message must be a message id or a Rocket.Chat message URL.',
+    )
     .replace(
       /Pass the message_id that carries the file, or run sync first\./g,
       'Pass --message <id> or run `rc-mcp sync` first.',
@@ -156,7 +162,13 @@ export function renderThread(res: Thread): string {
     '',
     ...res.replies.flatMap((m) => [renderMessage(m, { inThread: true }), '']),
   ];
-  if (res.truncated) lines.push(`more: rc-mcp thread ${res.root.id} -n <larger limit, up to 1000>`);
+  if (res.truncated) {
+    lines.push(
+      res.total_replies <= 1000
+        ? `more: rc-mcp thread ${res.root.id} -n ${res.total_replies}`
+        : `more: rc-mcp thread ${res.root.id} -n 1000 (at most 1000 of the ${res.total_replies} replies can be listed; search the thread with \`rc-mcp search <words> -t ${res.root.id}\`)`,
+    );
+  }
   lines.push(...notesLines(res.notes));
   return lines.join('\n').trimEnd();
 }
@@ -184,7 +196,7 @@ export function renderSearch(res: Search): string {
     if (r.reply_count) head.push(`${r.reply_count} ${r.reply_count === 1 ? 'reply' : 'replies'}`);
     if (r.source !== 'index') head.push(`source=${r.source}`);
     lines.push(`${head[0]} ${head.slice(1).join(' · ')}`);
-    if (r.undecryptable) lines.push(`  [undecryptable: ${r.undecryptable.reason}]`);
+    if (r.undecryptable) lines.push(`  [undecryptable: ${r.undecryptable.reason}] ${r.undecryptable.hint}`);
     else lines.push(`  ${(r.snippet || r.text).replace(/\s*\n\s*/g, ' ').slice(0, 300)}`);
     lines.push(`  ${r.permalink}`);
   }

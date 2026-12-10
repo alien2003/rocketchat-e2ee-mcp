@@ -34,16 +34,18 @@ Rooms can be given by id, name, display name or `@username` (DM). Dates are ISO 
    prefixes if nothing comes back. Narrow with `-r`, `-f` or dates when there are many hits.
 2. Results and messages print `id=<id>`; a result with `N replies` or `in-thread=<id>` belongs to a thread. Read the
    whole thread with `rc-mcp thread <id>` before answering: decisions and how-tos are usually in the replies.
-3. Attachments print `📎 name (type, size) file_id=<id>`. `rc-mcp file <file_id>` prints a text file; other files
-   are saved and the path is printed, so you can open it (for example an image). In ephemeral mode, pass
-   `-o <path>` for files that are not text.
-4. Quote messages with their author and date, and give the permalink (printed by `thread`, `message` and
-   `search`) so the user can open them.
+3. Attachments print `📎 name (type, size) file_id=<id>`. `rc-mcp file <file_id>` prints a text file unchanged;
+   other files are saved and the path is printed, so you can open it (for example an image). In ephemeral mode,
+   pass `-o <path>` for files that are not text (`output-required`).
+4. Quote messages with their author and date, and give the permalink so the user can open them. `search`,
+   `message` and a thread's root print it; for any other message (a thread reply, a line from `messages`), run
+   `rc-mcp message <id>` to get it rather than building a URL yourself.
 5. A message printed as `[undecryptable: <reason>]` could not be decrypted; say so with the hint shown. Never guess
    its content.
 6. Lines starting with `note:` matter: for example older history may not be indexed yet (`rc-mcp sync`), or
    Rocket.Chat was unreachable and results came from the local index.
 7. Add `--json` when you need exact fields (it prints the MCP tool's JSON payload), for example to pipe into `jq`.
+   Piping into `head` is fine.
 
 Errors are printed to stderr as `rc-mcp: <message> [<code>]` with a `→` hint; exit code 1 is an error, 2 a
 configuration problem. `room-not-found`: run `rc-mcp rooms`. `rocketchat-unauthorized` or `e2ee-*` codes: run

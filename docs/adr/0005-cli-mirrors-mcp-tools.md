@@ -23,9 +23,14 @@ MCP server:
 1. **Every MCP tool has a CLI command** with the same options and limits: `rooms` (`list_rooms`), `messages`
    (`get_messages`), `thread` (`get_thread`), `message` (`get_message`), `search`, `sync`, `file` (`get_file`) and
    `user` (`get_user`). Both call the same functions in `src/mcp/operations.ts`; the CLI adds no behaviour of its
-   own beyond output and file handling.
-2. **`--json` prints exactly the tool's payload**, so anything documented for a tool holds for the command. A unit
-   test compares the two for every tool.
+   own beyond output and file handling. The intended differences, all because a terminal is not an MCP client:
+   - `sync` backfills a room's whole history by default (the tool stops at 2000 messages per call so a tool call
+     stays bounded), and `--max-messages` has no upper limit;
+   - `file` prints text unchanged, saves every other file (the tool returns images inline), takes `-o <path>`,
+     and `--max-inline-bytes` has no upper limit; in ephemeral mode it needs `-o` for anything that is not text.
+2. **`--json` prints exactly the tool's payload**, so anything documented for a tool holds for the command (for
+   `file`: the metadata plus `text` or `saved_to`). A unit test compares the two for every tool, `sync` with an
+   explicit `--max-messages 2000`.
 3. **The default output is compact text for an agent reading a terminal**: one header line per message with time
    (UTC), author, `id=` and thread facts, then the text; attachments with their `file_id`; and, when there is more
    to read, the exact next command (`older: rc-mcp messages <room id> --before <cursor> …`). Undecryptable
@@ -38,7 +43,11 @@ MCP server:
    and "all rooms synced at" timestamps of the server would reset on every call and every command would spend
    Rocket.Chat's rate limit (10 calls per minute per route by default) on the same refresh. Both live in the
    `meta` table and are shared by CLI commands and a running server. A sync of all rooms counts as a room-list
-   refresh, because it starts with one.
+   refresh, because it starts with one. The syncer caches subscriptions, and with them the room keys, per
+   process, and only its own refresh reloads them. So the shared refresh time only lets a new process skip its
+   first refresh: once a process has refreshed, its own time decides. Otherwise CLI commands run every minute
+   would keep a long-running server on stale keys after a room key change. Timestamps in the future (clock skew)
+   are ignored.
 6. **Commands are defined in `src/cli/program.ts` with injected dependencies** (app factory, output, exit), so the
    real command definitions are tested offline against the fixture-backed fake Rocket.Chat. `main.ts` only wires
    the real dependencies. The stdout rule still holds: neither module imports `output.ts` statically.

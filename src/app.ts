@@ -53,6 +53,7 @@ export class App {
   private syncerPromise: Promise<Syncer> | undefined;
   private refreshPromise: Promise<void> | undefined;
   private readonly pageSize: number | undefined;
+  private ownRoomsRefreshedAt = 0;
   private failureAt = 0;
   private lastFailure: string | undefined;
 
@@ -75,24 +76,38 @@ export class App {
   /**
    * When the room list was last refreshed and when every room was last synced, in epoch ms. Stored in the index
    * (not in memory) so separate processes sharing it, such as consecutive CLI commands and the MCP server, do not
-   * each repeat the same REST calls and run into Rocket.Chat's rate limits.
+   * each repeat the same REST calls and run into Rocket.Chat's rate limits. A value in the future (clock skew) is
+   * ignored.
    */
-  private get roomsRefreshedAt(): number {
-    return Number(this.store.getMeta(ROOMS_REFRESHED_KEY) ?? 0) || 0;
+  private get sharedRoomsRefreshedAt(): number {
+    const ms = Number(this.store.getMeta(ROOMS_REFRESHED_KEY) ?? 0) || 0;
+    return ms > Date.now() ? 0 : ms;
   }
 
-  private set roomsRefreshedAt(ms: number) {
-    this.store.setMeta(ROOMS_REFRESHED_KEY, String(ms));
+  /**
+   * When the room list counts as fresh for this process. The syncer caches subscriptions (and with them the room
+   * keys) per process, and only its own refresh reloads that cache. So once this process has refreshed, its own
+   * time decides; the shared time only lets a new process (a CLI command) skip its first refresh. Otherwise CLI
+   * commands run every minute would keep a long-running server on a stale key cache.
+   */
+  private get roomsRefreshedAt(): number {
+    return this.ownRoomsRefreshedAt || this.sharedRoomsRefreshedAt;
+  }
+
+  private markRoomsRefreshed(ms: number): void {
+    if (ms > this.ownRoomsRefreshedAt) this.ownRoomsRefreshedAt = ms;
+    if (ms > this.sharedRoomsRefreshedAt) this.store.setMeta(ROOMS_REFRESHED_KEY, String(ms));
   }
 
   /** Records a finished sync of all rooms that started at `startedAt`; it refreshed the room list first. */
   recordGlobalSync(startedAt: number): void {
     this.lastGlobalSyncAt = startedAt;
-    if (startedAt > this.roomsRefreshedAt) this.roomsRefreshedAt = startedAt;
+    this.markRoomsRefreshed(startedAt);
   }
 
   get lastGlobalSyncAt(): number {
-    return Number(this.store.getMeta(GLOBAL_SYNC_KEY) ?? 0) || 0;
+    const ms = Number(this.store.getMeta(GLOBAL_SYNC_KEY) ?? 0) || 0;
+    return ms > Date.now() ? 0 : ms;
   }
 
   set lastGlobalSyncAt(ms: number) {
@@ -147,8 +162,9 @@ export class App {
   refreshRooms(maxAgeMs = 60_000): Promise<void> {
     if (Date.now() - this.roomsRefreshedAt < maxAgeMs && this.store.listRooms().length > 0) return Promise.resolve();
     this.refreshPromise ??= (async () => {
+      const started = Date.now();
       await (await this.syncer()).refreshRooms();
-      this.roomsRefreshedAt = Date.now();
+      this.markRoomsRefreshed(started);
     })().finally(() => {
       this.refreshPromise = undefined;
     });

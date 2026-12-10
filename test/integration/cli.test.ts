@@ -37,7 +37,10 @@ async function rc(args: string[], env: Record<string, string> = {}) {
         RC_AUTH_TOKEN: alice.authToken,
         RC_E2EE_PASSWORD: alice.e2eePassword ?? '',
         RC_MCP_DATA_DIR: dataDir,
+        RC_MCP_EPHEMERAL: '0',
+        // No user config file: an empty RC_MCP_CONFIG falls back to $XDG_CONFIG_HOME/rc-mcp/config.json.
         RC_MCP_CONFIG: '',
+        XDG_CONFIG_HOME: dataDir,
         RC_MCP_LOG_LEVEL: 'warn',
         ...env,
       },

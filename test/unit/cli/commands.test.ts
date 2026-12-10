@@ -2,15 +2,16 @@
  * The CLI commands, driven through the real commander program (`buildProgram`) against the offline fake
  * Rocket.Chat built from the committed real-client fixtures.
  */
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { type Command, CommanderError } from 'commander';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../../src/app.ts';
-import { buildProgram } from '../../../src/cli/program.ts';
+import { buildProgram, closest } from '../../../src/cli/program.ts';
 import { forCli, renderMessage, shellArg } from '../../../src/cli/render.ts';
 import type { Config } from '../../../src/config.ts';
 import { createServer } from '../../../src/mcp/server.ts';
@@ -67,6 +68,7 @@ function overrideAll(cmd: Command, sink: { out: string[]; err: string[] }): void
 async function cli(argv: string[], opts: CliOptions = {}) {
   const rc = opts.rc ?? new FakeRc(DIR, 'alice');
   const sink = { out: [] as string[], err: [] as string[] };
+  const raw: Buffer[] = [];
   let exitCode = 0;
   const program = buildProgram({
     makeApp: () => new App({ config: configFor(rc, opts), client: rc }),
@@ -74,6 +76,10 @@ async function cli(argv: string[], opts: CliOptions = {}) {
     output: async () => ({
       out: (t) => sink.out.push(t.endsWith('\n') ? t : `${t}\n`),
       outJson: (d) => sink.out.push(`${JSON.stringify(d, null, 2)}\n`),
+      outRaw: (b) => {
+        raw.push(Buffer.from(b));
+        sink.out.push(Buffer.from(b).toString('utf8'));
+      },
     }),
     stderr: (t) => sink.err.push(t),
     exit: (code) => {
@@ -98,6 +104,8 @@ async function cli(argv: string[], opts: CliOptions = {}) {
     program,
     stdout,
     stderr: sink.err.join(''),
+    /** What was written with outRaw, byte for byte. */
+    raw: Buffer.concat(raw),
     exitCode,
     json: () => JSON.parse(stdout) as Record<string, unknown>,
   };
@@ -205,10 +213,30 @@ describe('CLI: --json is the MCP tool payload', () => {
       ['search', 'version', '-t', msg(fixture, 'M1-plain').msgId],
     ],
     ['get_user', { username: 'bob' }, ['user', '@bob']],
+    ['sync', { max_messages: 2000 }, ['sync', '--max-messages', '2000']],
   ] as const)('%s %j', async (tool, args, argv) => {
     const [mcp, run] = await Promise.all([mcpCall(tool, args), cli([...argv, '--json'])]);
     expect(run.exitCode, run.stderr).toBe(0);
     expect(stable(run.json())).toEqual(stable(mcp));
+  });
+});
+
+describe('CLI: --json of file is the get_file metadata plus the text', () => {
+  it('get_file', async () => {
+    const id = msg(fixture, 'M7-file-text').msgId;
+    const rc = new FakeRc(DIR, 'alice');
+    const app = new App({ config: configFor(rc, {}), client: rc });
+    const server = createServer(app);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: 'test', version: '0' });
+    await client.connect(clientTransport);
+    const res = await client.callTool({ name: 'get_file', arguments: { message_id: id } });
+    const content = res.content as Array<{ text?: string }>;
+    await client.close();
+    app.close();
+    const run = await cli(['file', '-m', id, '--json']);
+    expect(run.json()).toEqual({ ...JSON.parse(content[0]?.text ?? '{}'), text: content[1]?.text });
   });
 });
 
@@ -281,7 +309,12 @@ describe('CLI: text output', () => {
     }
     const limited = await cli(['thread', m1.msgId, '-n', '1']);
     expect(limited.stdout).toContain('showing the first 1');
-    expect(limited.stdout).toContain(`more: rc-mcp thread ${m1.msgId} -n`);
+    expect(limited.stdout).toMatch(new RegExp(`^more: rc-mcp thread ${m1.msgId} -n 2$`, 'm'));
+    // The printed command is runnable as is and returns every reply.
+    const more = limited.stdout.match(/^more: rc-mcp (.+)$/m)?.[1]?.split(' ') ?? [];
+    const all = await cli(more);
+    expect(all.stdout).toContain('2 replies; times in UTC');
+    expect(all.stdout).not.toContain('more:');
   });
 
   it('message: by permalink, with the quoted message resolved (or not, with --no-quotes)', async () => {
@@ -356,9 +389,11 @@ describe('CLI: text output', () => {
 describe('CLI: files', () => {
   it('prints a text attachment as-is on stdout, its description on stderr', async () => {
     const rc = new FakeRc(DIR, 'alice');
-    const { stdout, stderr, exitCode } = await cli(['file', '-m', msg(rc, 'M7-file-text').msgId]);
+    const { stdout, stderr, exitCode, raw } = await cli(['file', '-m', msg(rc, 'M7-file-text').msgId]);
     expect(exitCode, stderr).toBe(0);
-    expect(stdout).toBe(readFileSync(join(DIR, 'plain', 'release-checklist.md'), 'utf8'));
+    // Byte for byte: no added newline, no re-encoding (the redirected file matches the uploader's SHA-256).
+    expect(raw.equals(readFileSync(join(DIR, 'plain', 'release-checklist.md')))).toBe(true);
+    expect(stdout).toBe(raw.toString('utf8'));
     expect(stderr).toMatch(/^release-checklist\.md file_id=\S+ \(text\/markdown, .*encrypted, integrity verified/);
   });
 
@@ -415,6 +450,17 @@ describe('CLI: files', () => {
     expect(stderr).toContain('Pass -o <path>');
   });
 
+  it('in ephemeral mode without -o, a download larger than --max-inline-bytes stops early', async () => {
+    const rc = new FakeRc(DIR, 'alice');
+    const { exitCode, stderr } = await cli(['file', '-m', msg(rc, 'M7-file-text').msgId, '--max-inline-bytes', '10'], {
+      rc,
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain('larger than 10 bytes');
+    expect(stderr).toContain('[output-required]');
+    expect(rc.downloadLimits).toEqual([10]);
+  });
+
   it('--max-inline-bytes 0 saves even a text file instead of printing it', async () => {
     const rc = new FakeRc(DIR, 'alice');
     const dataDir = tmp();
@@ -439,7 +485,8 @@ describe('CLI: errors', () => {
   it('invalid dates and missing references are invalid-argument', async () => {
     expect((await cli(['messages', GROUP.rid, '--before', 'yesterday'])).stderr).toContain('[invalid-argument]');
     expect((await cli(['message', 'not a valid id'])).stderr).toContain('[invalid-argument]');
-    expect((await cli(['file'])).stderr).toContain('Provide file_id or message_id.');
+    // Messages that name tool arguments are phrased for the CLI.
+    expect((await cli(['file'])).stderr).toContain('Provide a file_id or --message <id>. [invalid-argument]');
   });
 
   it('network failures map to rocketchat-* codes with the doctor hint', async () => {
@@ -456,9 +503,20 @@ describe('CLI: errors', () => {
     const dataDir = tmp();
     await cli(['sync'], { rc, dataDir });
     rc.down = true;
-    const { exitCode, stdout } = await cli(['search', 'runbook'], { rc, dataDir });
-    expect(exitCode).toBe(0);
-    expect(stdout).toMatch(/^[1-9]\d* result\(s\)/m);
+    // Six minutes later the index is stale, so the commands need the network.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6 * 60_000 });
+    try {
+      const search = await cli(['search', 'runbook'], { rc, dataDir });
+      expect(search.exitCode, search.stderr).toBe(0);
+      expect(search.stdout).toMatch(/^[1-9]\d* result\(s\)/m);
+      expect(search.stdout).toMatch(/^note: could not .*results come from the local index and may be stale$/m);
+      const page = await cli(['messages', GROUP.rid, '-n', '3'], { rc, dataDir });
+      expect(page.exitCode, page.stderr).toBe(0);
+      expect(page.stdout).toContain('3 message(s)');
+      expect(page.stdout).toMatch(/^note: .*local index/m);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -474,6 +532,37 @@ describe('CLI: consecutive commands share staleness through the index', () => {
     expect(later).not.toContain('subscriptions.get');
     expect(later).not.toContain('rooms.get');
     expect(later).not.toContain('rooms.history');
+  });
+
+  it('a long-running process keeps refreshing on its own schedule, whatever other processes record', async () => {
+    const rc = new FakeRc(DIR, 'alice');
+    const dataDir = tmp();
+    const server = new App({ config: configFor(rc, { dataDir }), client: rc });
+    try {
+      await server.refreshRooms(0); // like serve's warm-up
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 });
+      // A CLI command refreshes the room list a minute later; the server's own cache is still a minute old.
+      await cli(['rooms'], { rc, dataDir });
+      const before = rc.calls.length;
+      await server.refreshRooms(60_000);
+      expect(rc.calls.slice(before).map((c) => c.endpoint)).toContain('subscriptions.get');
+      // Right after its own refresh it does not refresh again.
+      const after = rc.calls.length;
+      await server.refreshRooms(60_000);
+      expect(rc.calls.length).toBe(after);
+    } finally {
+      vi.useRealTimers();
+      server.close();
+    }
+  });
+
+  it('a timestamp in the future (clock skew) is ignored', async () => {
+    const rc = new FakeRc(DIR, 'alice');
+    const dataDir = tmp();
+    const a = new App({ config: configFor(rc, { dataDir }), client: rc });
+    a.lastGlobalSyncAt = Date.now() + 3_600_000;
+    expect(a.lastGlobalSyncAt).toBe(0);
+    a.close();
   });
 
   it('the timestamps live in the index, so they survive a new App on the same data dir', () => {
@@ -510,6 +599,45 @@ describe('CLI: maintenance commands', () => {
     expect(done.stdout).toMatch(/^purged \d+ item\(s\)/);
     expect(existsSync(join(dataDir, 'files'))).toBe(false);
     expect(existsSync(join(dataDir, 'index.sqlite'))).toBe(false);
+  });
+});
+
+describe('CLI: stdout closed early', () => {
+  it('a reader that stops (`| head`) ends the command quietly with exit 0, not an EPIPE crash', async () => {
+    const script = [
+      "process.on('uncaughtException', (e) => { process.stderr.write('UNCAUGHT ' + e.code); process.exit(1); });",
+      `const m = await import(${JSON.stringify(join(REPO_ROOT, 'src', 'cli', 'output.ts'))});`,
+      "for (let i = 0; i < 20000; i++) m.out('x'.repeat(100));",
+    ].join('\n');
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += String(d);
+    });
+    child.stdout.once('data', () => child.stdout.destroy());
+    const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+  });
+});
+
+describe('CLI: unknown commands', () => {
+  it.each([
+    ['room', "unknown command 'room' (did you mean 'rooms'?)"],
+    ['serch', "unknown command 'serch' (did you mean 'search'?)"],
+    ['threads', "unknown command 'threads' (did you mean 'thread'?)"],
+    ['frobnicate', "unknown command 'frobnicate'\nCommands: rooms,"],
+  ])('%s', async (word, expected) => {
+    const { exitCode, stderr, stdout } = await cli([word, 'x']);
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain(expected);
+  });
+
+  it('closest only suggests likely typos', () => {
+    expect(closest('mesages', ['messages', 'message'])).toBe('messages');
+    expect(closest('USER', ['user'])).toBe('user');
+    expect(closest('zzz', ['rooms', 'user'])).toBeUndefined();
   });
 });
 

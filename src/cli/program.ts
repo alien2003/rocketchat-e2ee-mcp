@@ -11,7 +11,7 @@
  */
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { Command, InvalidArgumentError, Option } from 'commander';
+import { Argument, Command, InvalidArgumentError, Option } from 'commander';
 import type { App } from '../app.ts';
 import { ConfigError, type loadConfig } from '../config.ts';
 import { DB_FILENAME } from '../index/db.ts';
@@ -22,6 +22,8 @@ import { forCli } from './render.ts';
 export interface Output {
   out(text: string): void;
   outJson(data: unknown): void;
+  /** Bytes unchanged, without an added newline. */
+  outRaw(data: Uint8Array): void;
 }
 
 export interface CliDeps {
@@ -71,6 +73,28 @@ Reading chat (every command is read-only; times are UTC):
 Add --json to any of them for the MCP tool's JSON payload. Undecryptable messages
 show the reason instead of text. \`rc-mcp <command> --help\` lists the options.`;
 
+/** The candidate closest to `word` by edit distance, if it is close enough to be a likely typo. */
+export function closest(word: string, candidates: string[]): string | undefined {
+  const distance = (a: string, b: string) => {
+    let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const row = [i];
+      for (let j = 1; j <= b.length; j++) {
+        row[j] = Math.min(
+          (prev[j] ?? 0) + 1,
+          (row[j - 1] ?? 0) + 1,
+          (prev[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
+        );
+      }
+      prev = row;
+    }
+    return prev[b.length] ?? Number.POSITIVE_INFINITY;
+  };
+  const ranked = candidates.map((c) => ({ c, d: distance(word.toLowerCase(), c) })).sort((x, y) => x.d - y.d);
+  const best = ranked[0];
+  return best && best.d <= Math.max(1, Math.floor(word.length / 3)) ? best.c : undefined;
+}
+
 const jsonOption = () => new Option('--json', 'print the result as JSON (the same payload as the MCP tool)');
 
 export function buildProgram(deps: CliDeps): Command {
@@ -80,7 +104,7 @@ export function buildProgram(deps: CliDeps): Command {
       return deps.exit(2);
     }
     const e = toErrorPayload(error);
-    deps.stderr(`rc-mcp: ${e.message} [${e.code}]${e.hint ? `\n  → ${forCli(e.hint)}` : ''}\n`);
+    deps.stderr(`rc-mcp: ${forCli(e.message)} [${e.code}]${e.hint ? `\n  → ${forCli(e.hint)}` : ''}\n`);
     return deps.exit(1);
   }
 
@@ -111,7 +135,18 @@ export function buildProgram(deps: CliDeps): Command {
   program
     .command('serve', { isDefault: true })
     .description('run the MCP server over stdio (default)')
-    .action(async () => {
+    // As the default command, serve receives any unknown command word: report it instead of starting the server.
+    .addArgument(new Argument('[unknown...]').argOptional())
+    .action(async (unknown: string[]) => {
+      if (unknown.length) {
+        const word = unknown[0] ?? '';
+        const names = program.commands.map((c) => c.name()).filter((n) => n !== 'serve');
+        const guess = closest(word, names);
+        deps.stderr(
+          `rc-mcp: unknown command '${word}'${guess ? ` (did you mean '${guess}'?)` : ''}\nCommands: ${names.join(', ')}. See \`rc-mcp --help\`.\n`,
+        );
+        return deps.exit(1);
+      }
       try {
         if (!deps.serve) throw new Error('serve is not available here');
         await deps.serve(deps.makeApp({ interactive: true }));
@@ -322,32 +357,44 @@ export function buildProgram(deps: CliDeps): Command {
         withApp(async (app, io) => {
           const { downloadFile, saveToFilesDir, writePrivateFile, ToolError } = await import('../mcp/operations.ts');
           const { renderFileMeta } = await import('./render.ts');
-          const file = await downloadFile(app, {
-            ...(fileId ? { file_id: fileId } : {}),
-            ...(opts.message ? { message_id: opts.message } : {}),
-          });
+          const maxInline = opts.maxInlineBytes ?? 256 * 1024;
+          const outputRequired = (why: string) =>
+            new ToolError(
+              'output-required',
+              `${why}, and ephemeral mode never saves decrypted files.`,
+              'Pass -o <path> to write it to a file of your choice.',
+            );
+          // Without -o, ephemeral mode can only print text up to maxInline: stop larger downloads early.
+          const file = await downloadFile(
+            app,
+            {
+              ...(fileId ? { file_id: fileId } : {}),
+              ...(opts.message ? { message_id: opts.message } : {}),
+            },
+            undefined,
+            app.config.ephemeral && !opts.output
+              ? { maxBytes: maxInline, tooLarge: (max) => outputRequired(`The file is larger than ${max} bytes`) }
+              : {},
+          );
           let meta: Record<string, unknown>;
           let text: string | undefined;
           if (opts.output) {
             await writePrivateFile(opts.output, file.bytes);
             meta = { ...file.meta, inline: false, saved_to: opts.output };
-          } else if (file.isText && file.bytes.length <= (opts.maxInlineBytes ?? 256 * 1024)) {
+          } else if (file.isText && file.bytes.length <= maxInline) {
             text = new TextDecoder('utf-8').decode(file.bytes);
             meta = { ...file.meta, inline: true };
           } else if (app.config.ephemeral) {
-            throw new ToolError(
-              'output-required',
-              `${String(file.meta.name)} is not printable text, and ephemeral mode never saves decrypted files.`,
-              'Pass -o <path> to write it to a file of your choice.',
-            );
+            throw outputRequired(`${String(file.meta.name)} is not text of at most ${maxInline} bytes`);
           } else {
             meta = { ...file.meta, inline: false, saved_to: await saveToFilesDir(app, file) };
           }
           if (opts.json) return io.outJson(text === undefined ? meta : { ...meta, text });
           if (text !== undefined) {
-            // The content alone on stdout (so `> file` works); the description on stderr.
+            // The decrypted bytes alone and unchanged on stdout (so `> file` gives an exact copy); the description
+            // on stderr.
             deps.stderr(`${renderFileMeta(meta)}\n`);
-            io.out(text);
+            io.outRaw(file.bytes);
           } else {
             io.out(`saved ${renderFileMeta(meta)}\n  → ${String(meta.saved_to)}`);
           }

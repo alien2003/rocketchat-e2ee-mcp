@@ -17,9 +17,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   go to stderr as `rc-mcp: <message> [<code>]` with a hint that names CLI commands, not tools.
 - `rc-mcp search` takes `-t, --thread <id|url>` and `--server` / `--no-server` (`thread_id` and
   `include_server_search` of the tool).
-- `rc-mcp file` prints a text attachment as-is (so it can be redirected), saves other files to the private files
-  directory like `get_file`, or writes the decrypted file to `-o <path>` (mode 0600). In ephemeral mode it never
-  saves, and a file that isn't printable text needs `-o` (`output-required`).
+- `rc-mcp file` prints a text attachment byte for byte (so it can be redirected), saves other files to the
+  private files directory like `get_file`, or writes the decrypted file to `-o <path>` (mode 0600). In ephemeral
+  mode it never saves: a file that isn't text within `--max-inline-bytes` needs `-o` (`output-required`), and the
+  download stops as soon as it is larger.
+- An unknown command (`rc-mcp room`) is reported with the closest command instead of being passed to `serve`.
+- Output cut short by the reader (`rc-mcp … | head`) ends the command quietly with exit code 0 instead of an
+  EPIPE error.
 - A Claude Code skill, `skills/rocketchat/SKILL.md`, that teaches Claude to use the CLI. It ships in the npm package.
 
 ### Changed
@@ -27,8 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The time of the last room-list refresh and of the last sync of all rooms is stored in the index instead of in
   memory. Consecutive CLI commands and a running `rc-mcp serve` share it, so they no longer each refresh the room
   list or re-sync all rooms, which used up Rocket.Chat's rate limit. A sync of all rooms also counts as a
-  room-list refresh.
-- `rc-mcp` errors include the error code (`rc-mcp: <message> [<code>]`), and their hints name CLI commands.
+  room-list refresh. A process that has refreshed the room list itself keeps its own schedule, so a long-running
+  server still reloads its room keys. Timestamps in the future are ignored.
+- `rc-mcp` errors include the error code (`rc-mcp: <message> [<code>]`), and their messages and hints name CLI
+  commands and options.
 - `rc-mcp search` text output shows each result's room, author, `id=` and thread facts on one line.
 - `get_file` sets a saved file to mode 0600 also when a file of that name already existed.
 

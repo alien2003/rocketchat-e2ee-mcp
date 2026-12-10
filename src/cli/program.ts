@@ -136,14 +136,17 @@ export function buildProgram(deps: CliDeps): Command {
     .command('serve', { isDefault: true })
     .description('run the MCP server over stdio (default)')
     // As the default command, serve receives any unknown command word: report it instead of starting the server.
+    // Unknown options are collected too, so `rc-mcp serch deploy -n 5` still gets the suggestion.
     .addArgument(new Argument('[unknown...]').argOptional())
+    .allowUnknownOption()
+    .usage('[options]')
     .action(async (unknown: string[]) => {
-      if (unknown.length) {
-        const word = unknown[0] ?? '';
+      const word = unknown[0];
+      if (word !== undefined) {
         const names = program.commands.map((c) => c.name()).filter((n) => n !== 'serve');
-        const guess = closest(word, names);
+        const guess = word.startsWith('-') ? undefined : closest(word, names);
         deps.stderr(
-          `rc-mcp: unknown command '${word}'${guess ? ` (did you mean '${guess}'?)` : ''}\nCommands: ${names.join(', ')}. See \`rc-mcp --help\`.\n`,
+          `rc-mcp: ${word.startsWith('-') ? 'unknown option' : 'unknown command'} '${word}'${guess ? ` (did you mean '${guess}'?)` : ''}\nCommands: ${names.join(', ')}. See \`rc-mcp --help\`.\n`,
         );
         return deps.exit(1);
       }
@@ -274,7 +277,10 @@ export function buildProgram(deps: CliDeps): Command {
     .option('--before <date>', 'only messages strictly before this ISO date/time')
     .option('-t, --thread <id>', 'limit to one thread (root message id or thread URL)')
     .addOption(new Option('-n, --limit <n>', 'maximum results (1-100, default 20)').argParser(intOption(1, 100)))
-    .option('--server', 'also query Rocket.Chat server search for unencrypted rooms (default: only with --room)')
+    .option(
+      '--server',
+      'also query Rocket.Chat server search for unencrypted rooms (default: only with --room, and not with --no-refresh)',
+    )
     .option('--no-server', 'never query Rocket.Chat server search')
     .option('--no-refresh', 'do not sync stale rooms first')
     .addOption(jsonOption())

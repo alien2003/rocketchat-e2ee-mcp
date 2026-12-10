@@ -92,7 +92,7 @@ docs/adr/            architecture decision records
   import `output.ts` at top level) and dynamically (spawns `rc-mcp serve`, requires every stdout line to be
   JSON-RPC). Diagnostics go to stderr.
 - **CLI mirrors the tools.** Each MCP tool in `src/mcp/server.ts` has a command in `src/cli/program.ts` with the
-  same options, limits and `--json` payload; `test/unit/cli/commands.test.ts` checks the parity. Add or change
+  same options, limits and `--json` payload (deliberate differences for `sync` and `file` are listed in ADR 0005); `test/unit/cli/commands.test.ts` checks the parity. Add or change
   both together. Hints and notes written for the tools are rewritten for the CLI by `forCli` in `render.ts`; a
   test fails if one names a tool that `forCli` does not translate.
 - **No circular crypto tests.** Never encrypt with our code to test our decryption: a misread format would pass on

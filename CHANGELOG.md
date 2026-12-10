@@ -21,7 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   private files directory like `get_file`, or writes the decrypted file to `-o <path>` (mode 0600). In ephemeral
   mode it never saves: a file that isn't text within `--max-inline-bytes` needs `-o` (`output-required`), and the
   download stops as soon as it is larger.
-- An unknown command (`rc-mcp room`) is reported with the closest command instead of being passed to `serve`.
+- An unknown command (`rc-mcp room`, also with options after it) or option is reported, with the closest command,
+  instead of being passed to `serve`.
 - Output cut short by the reader (`rc-mcp … | head`) ends the command quietly with exit code 0 instead of an
   EPIPE error.
 - A Claude Code skill, `skills/rocketchat/SKILL.md`, that teaches Claude to use the CLI. It ships in the npm package.

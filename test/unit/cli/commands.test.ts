@@ -430,6 +430,15 @@ describe('CLI: files', () => {
     expect(stdout).toMatch(/^saved diagram\.png file_id=\S+ \(image\/png, .*integrity verified/m);
   });
 
+  it('-o to a device such as /dev/null works and leaves its mode alone', async () => {
+    const rc = new FakeRc(DIR, 'alice');
+    const mode = statSync('/dev/null').mode;
+    const { exitCode, stderr } = await cli(['file', '-m', msg(rc, 'M8-file-image').msgId, '-o', '/dev/null']);
+    expect(exitCode, stderr).toBe(0);
+    expect(existsSync('/dev/null')).toBe(true);
+    expect(statSync('/dev/null').mode).toBe(mode);
+  });
+
   it('-o writes the decrypted file with mode 0600, also over an existing file', async () => {
     const rc = new FakeRc(DIR, 'alice');
     const target = join(tmp(), 'out.png');
@@ -556,6 +565,29 @@ describe('CLI: consecutive commands share staleness through the index', () => {
     }
   });
 
+  it('a process whose own first refresh failed still refreshes once the shared time is a minute old', async () => {
+    const rc = new FakeRc(DIR, 'alice');
+    const dataDir = tmp();
+    await cli(['rooms'], { rc, dataDir }); // the index has rooms and a fresh shared refresh time
+    const server = new App({ config: configFor(rc, { dataDir }), client: rc }); // its warm-up never ran
+    try {
+      await server.refreshRooms(60_000); // skipped: the shared time is fresh
+      for (let minute = 1; minute <= 3; minute++) {
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 });
+        await cli(['rooms', 'x'], { rc, dataDir }); // another process keeps the shared time fresh
+        const before = rc.calls.length;
+        await server.refreshRooms(60_000);
+        expect(
+          rc.calls.slice(before).map((c) => c.endpoint),
+          `minute ${minute}`,
+        ).toContain('subscriptions.get');
+      }
+    } finally {
+      vi.useRealTimers();
+      server.close();
+    }
+  });
+
   it('a timestamp in the future (clock skew) is ignored', async () => {
     const rc = new FakeRc(DIR, 'alice');
     const dataDir = tmp();
@@ -632,6 +664,15 @@ describe('CLI: unknown commands', () => {
     expect(exitCode).toBe(1);
     expect(stdout).toBe('');
     expect(stderr).toContain(expected);
+  });
+
+  it('also with options after the mistyped command, and for unknown options', async () => {
+    const typo = await cli(['serch', 'deploy', '-n', '5', '--json']);
+    expect(typo.exitCode).toBe(1);
+    expect(typo.stderr).toContain("unknown command 'serch' (did you mean 'search'?)");
+    const opt = await cli(['--bogus']);
+    expect(opt.exitCode).toBe(1);
+    expect(opt.stderr).toContain("unknown option '--bogus'");
   });
 
   it('closest only suggests likely typos', () => {

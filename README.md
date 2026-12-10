@@ -537,10 +537,10 @@ rc-mcp --version | --help
 | Command | MCP tool | Notes |
 | --- | --- | --- |
 | `rooms` | `list_rooms` | One line per room: name, type, `encrypted key=<status>`, `id=`, last activity and `indexed=<n>` (`<n>+` while older history is not indexed yet). |
-| `messages` | `get_messages` | Newest page first by default, oldest first within the page. When there is more, the last line is the exact command for the previous page (`older: rc-mcp messages <room id> --before <cursor> …`). `--threads` = `include_thread_replies`. |
-| `thread` | `get_thread` | Accepts the root id, any reply id or a pasted thread/message URL. Prints the root with its permalink, then every reply in order. When `-n` cut the list, the last line is the command that lists all replies. |
+| `messages` | `get_messages` | Newest page first by default, oldest first within the page. When there is more, a line `older: rc-mcp messages <room id> --before <cursor> …` gives the exact command for the previous page (`note:` lines may follow it). `--threads` = `include_thread_replies`. |
+| `thread` | `get_thread` | Accepts the root id, any reply id or a pasted thread/message URL. Prints the root with its permalink, then every reply in order. When `-n` cut the list, a `more:` line gives the command that lists all replies (up to 1000; for longer threads a note says to search them with `-t`). |
 | `message` | `get_message` | Accepts an id or a permalink. Quoted messages are resolved and printed below it unless `--no-quotes`. |
-| `search` | `search` | Put the query words before the options, because `-r` and `-f` take several values. By default it syncs stale rooms first; `--no-refresh` skips that and searches what is already indexed. `--server` / `--no-server` set `include_server_search` (default: only with `--room`). |
+| `search` | `search` | Put the query words before the options, because `-r` and `-f` take several values. By default it syncs stale rooms first; `--no-refresh` skips that and searches what is already indexed. `--server` / `--no-server` set `include_server_search` (default: only with `--room`, and never with `--no-refresh`). |
 | `sync` | `sync` | Without `room`, syncs all rooms that changed. Without `--max-messages` it backfills each room's whole history (the `sync` tool stops at 2000 messages per room per call). `--max-messages` limits backfill per room for this run; repeat until no room says `(history incomplete)`. `--full` discards the local copy and re-indexes. Exits with 1 if any room failed. |
 | `file` | `get_file` | Identify the file by `file_id`, by `--message`, or both. A text file up to `--max-inline-bytes` (default 262144) is printed byte for byte on stdout, with a one-line description on stderr, so `rc-mcp file <id> > notes.md` gives an exact copy. Any other file is saved (0600) to `<dataDir>/files/` and its path is printed; an agent can then open it, for example an image. `-o` writes the decrypted file to a path of your choice instead (mode 0600, also when it already existed). In ephemeral mode nothing is saved, so a file that isn't text within `--max-inline-bytes` needs `-o`; the download stops as soon as it is larger. |
 | `user` | `get_user` | A username, with or without `@`; with `--id`, a user id. |
@@ -555,11 +555,12 @@ rc-mcp --version | --help
   `[undecryptable: <reason>]` and a hint instead of text.
 - **Arguments** work as they do in the tools: rooms by id, name, display name or `@username`, messages and threads
   by id or pasted URL, and [dates](#tools) in ISO 8601. Numeric options are integers within the tool's limits (for
-  example `messages -n` 1–200); anything else is a usage error.
+  example `messages -n` 1–200); anything else is a usage error. Two have no upper limit, because a terminal command
+  need not stay small: `sync --max-messages` and `file --max-inline-bytes`.
 - **Staleness is shared.** Each command is a separate process, so the time of the last room-list refresh and the
-  last sync of all rooms is kept in the index. A new command then skips work done less than a minute (room list)
-  or five minutes (all rooms) ago, by another command or by a running `serve`, instead of spending Rocket.Chat's
-  rate limit again. A long-running `serve` still refreshes its own room keys on its own schedule. In ephemeral mode the index lives in memory, so every command starts cold: prefer a persistent data dir
+  last sync of all rooms is kept in the index. A new command then skips work done recently (room list: 60 s, or
+  15 s for `rooms` without a filter; all rooms: five minutes), by another command or by a running `serve`, instead
+  of spending Rocket.Chat's rate limit again. A long-running `serve` still refreshes its own room keys on its own schedule. In ephemeral mode the index lives in memory, so every command starts cold: prefer a persistent data dir
   for CLI use.
 - **Errors** go to stderr as `rc-mcp: <message> [<code>]`, followed by `→ <hint>`, with CLI commands and options
   in place of tool and argument names. The codes are the tools' error codes, plus `output-required` from `file`.

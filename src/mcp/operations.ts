@@ -5,7 +5,7 @@
  * unreachable they answer from the index and say so in `notes` instead of failing.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { chmod, rm, writeFile } from 'node:fs/promises';
+import { chmod, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { App } from '../app.ts';
 import { decryptFile, type FileEncryption, MAX_DECRYPT_BYTES } from '../e2ee/file.ts';
@@ -725,15 +725,34 @@ export async function saveToFilesDir(
   return target;
 }
 
-/** Writes a 0600 file (also when it already existed); never leaves a partial file behind. */
+/**
+ * Writes a file with mode 0600, also when it already existed. A failed write leaves no partial file behind. A
+ * device such as /dev/null keeps its mode; a regular file whose mode cannot be set (owned by someone else) is an
+ * error, but the written file is kept: it is where the caller asked for it.
+ */
 export async function writePrivateFile(target: string, bytes: Uint8Array | string): Promise<void> {
   // fs/promises writes in slices; writeFileSync refuses buffers above 2^31 - 1 bytes.
   try {
     await writeFile(target, bytes, { mode: 0o600 });
+  } catch (error) {
+    if (
+      await stat(target).then(
+        (s) => s.isFile(),
+        () => false,
+      )
+    )
+      await rm(target, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  if (!(await stat(target)).isFile()) return;
+  try {
     await chmod(target, 0o600);
   } catch (error) {
-    await rm(target, { force: true }).catch(() => undefined);
-    throw error;
+    throw new ToolError(
+      'file-mode',
+      `Wrote ${target} but could not restrict it to mode 0600 (${(error as NodeJS.ErrnoException).code ?? String(error)}).`,
+      'The file may be readable by others: check its owner and mode, or write to a file you own.',
+    );
   }
 }
 

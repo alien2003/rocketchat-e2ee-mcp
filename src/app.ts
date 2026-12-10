@@ -160,7 +160,12 @@ export class App {
 
   /** Refreshes the room list (2 REST calls) unless done within `maxAgeMs`; concurrent callers share one refresh. */
   refreshRooms(maxAgeMs = 60_000): Promise<void> {
-    if (Date.now() - this.roomsRefreshedAt < maxAgeMs && this.store.listRooms().length > 0) return Promise.resolve();
+    if (Date.now() - this.roomsRefreshedAt < maxAgeMs && this.store.listRooms().length > 0) {
+      // Skipped on another process's refresh: from now on this process keeps its own schedule (also when its own
+      // first refresh failed), so the shared time cannot postpone its refreshes forever.
+      this.ownRoomsRefreshedAt ||= this.sharedRoomsRefreshedAt;
+      return Promise.resolve();
+    }
     this.refreshPromise ??= (async () => {
       const started = Date.now();
       await (await this.syncer()).refreshRooms();

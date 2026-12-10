@@ -162,11 +162,12 @@ export function renderThread(res: Thread): string {
     '',
     ...res.replies.flatMap((m) => [renderMessage(m, { inThread: true }), '']),
   ];
-  if (res.truncated) {
+  if (res.truncated && res.returned < 1000) {
+    lines.push(`more: rc-mcp thread ${res.root.id} -n ${Math.min(res.total_replies, 1000)}`);
+  }
+  if (res.total_replies > 1000) {
     lines.push(
-      res.total_replies <= 1000
-        ? `more: rc-mcp thread ${res.root.id} -n ${res.total_replies}`
-        : `more: rc-mcp thread ${res.root.id} -n 1000 (at most 1000 of the ${res.total_replies} replies can be listed; search the thread with \`rc-mcp search <words> -t ${res.root.id}\`)`,
+      `note: at most 1000 of the ${res.total_replies} replies can be listed; find the others with \`rc-mcp search <words> -t ${res.root.id}\`.`,
     );
   }
   lines.push(...notesLines(res.notes));

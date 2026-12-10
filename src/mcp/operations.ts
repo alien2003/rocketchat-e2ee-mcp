@@ -5,7 +5,7 @@
  * unreachable they answer from the index and say so in `notes` instead of failing.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { rm, writeFile } from 'node:fs/promises';
+import { chmod, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { App } from '../app.ts';
 import { decryptFile, type FileEncryption, MAX_DECRYPT_BYTES } from '../e2ee/file.ts';
@@ -134,12 +134,13 @@ export async function syncRooms(
     const room = await resolveRoom(app, args.room);
     reports = [await syncer.syncRoom(room.rid, { full: args.full ?? false, ...(maxMessages ? { maxMessages } : {}) })];
   } else {
+    const started = Date.now();
     reports = await syncer.syncAll({
       full: args.full ?? false,
       skipUnchanged: !args.full,
       ...(maxMessages ? { maxMessages } : {}),
     });
-    app.lastGlobalSyncAt = Date.now();
+    app.recordGlobalSync(started);
   }
   const changed = reports.filter((r) => r.inserted || r.updated || r.deleted || r.error || !r.backfillComplete);
   return {
@@ -397,10 +398,11 @@ export async function search(
         }
       }
     } else if (Date.now() - app.lastGlobalSyncAt > 5 * 60_000) {
+      const started = Date.now();
       const r = await app.soft('sync rooms', async () =>
         (await app.syncer()).syncAll({ skipUnchanged: true, maxMessages: DEFAULT_SYNC_CHUNK }),
       );
-      if (r.ok) app.lastGlobalSyncAt = Date.now();
+      if (r.ok) app.recordGlobalSync(started);
       else notes.push(r.note);
     }
   }
@@ -550,12 +552,27 @@ async function decryptUploadMeta(app: App, upload: Upload, facts: FileFacts): Pr
   facts.sha256 ??= meta.hashes?.sha256;
 }
 
-/** `signal` is the MCP request's: a cancelled call stops the download instead of finishing it in the background. */
-export async function getFile(
+/** A downloaded attachment, decrypted when it came from an encrypted room. */
+export interface DownloadedFile {
+  meta: Record<string, unknown>;
+  fileId: string;
+  name: string | undefined;
+  type: string;
+  bytes: Uint8Array;
+  /** Text-like by MIME type or file extension. */
+  isText: boolean;
+}
+
+/**
+ * Finds, downloads and decrypts an attachment. `signal` is the caller's: a cancelled MCP call (or CLI command) stops
+ * the download instead of finishing it in the background. `maxBytes` stops a download early (`file-too-large`).
+ */
+export async function downloadFile(
   app: App,
-  args: { file_id?: string; message_id?: string; max_inline_bytes?: number },
+  args: { file_id?: string; message_id?: string },
   signal?: AbortSignal,
-): Promise<FileResult> {
+  options: { maxBytes?: number; tooLarge?: (maxBytes: number) => ToolError } = {},
+): Promise<DownloadedFile> {
   if (!args.file_id && !args.message_id) throw new ToolError('invalid-argument', 'Provide file_id or message_id.');
   if (args.file_id && !ID_PATTERN.test(args.file_id))
     throw new ToolError('invalid-argument', 'file_id has an invalid format.');
@@ -637,25 +654,20 @@ export async function getFile(
   }
 
   const path = facts.path ?? `/file-upload/${facts.fileId}/${encodeURIComponent(facts.name ?? facts.fileId)}`;
-  // Downloads have no size limit of their own. Stop early only where the file could not be used anyway: ephemeral
-  // mode returns everything inline (at most MAX_EPHEMERAL_BINARY_BYTES), and decryption takes MAX_DECRYPT_BYTES.
-  const ephemeralTooLarge = (size: string) =>
-    new ToolError(
-      'file-too-large',
-      `The file is ${size}; in ephemeral mode files are only returned inline (limit ${MAX_EPHEMERAL_BINARY_BYTES}).`,
-      'Disable RC_MCP_EPHEMERAL to have large files saved to the private data directory.',
-    );
-  const limit = app.config.ephemeral
-    ? MAX_EPHEMERAL_BINARY_BYTES
-    : facts.encryption
-      ? MAX_DECRYPT_BYTES
-      : Number.POSITIVE_INFINITY;
+  // Downloads have no size limit of their own. Stop early only where the file could not be used anyway: the
+  // caller's limit (ephemeral mode returns everything inline), and decryption takes at most MAX_DECRYPT_BYTES.
+  const tooLargeFor =
+    options.tooLarge ?? ((max: number) => new ToolError('file-too-large', `The file is larger than ${max} bytes.`));
+  const limit = Math.min(
+    options.maxBytes ?? Number.POSITIVE_INFINITY,
+    facts.encryption ? MAX_DECRYPT_BYTES : Number.POSITIVE_INFINITY,
+  );
   let downloaded: DownloadResult;
   try {
     downloaded = await app.client.download(new URL(path, 'http://x').pathname, limit, signal);
   } catch (error) {
     if (!(error instanceof RcApiError && error.code === 'too-large')) throw error;
-    if (app.config.ephemeral) throw ephemeralTooLarge(`larger than ${limit} bytes`);
+    if (options.maxBytes !== undefined && limit === options.maxBytes) throw tooLargeFor(options.maxBytes);
     throw new ToolError(
       'file-too-large',
       `The encrypted file is larger than ${MAX_DECRYPT_BYTES} bytes, the most WebCrypto can decrypt in one piece.`,
@@ -678,9 +690,70 @@ export async function getFile(
     ...(messageId ? { message_id: messageId } : {}),
   };
 
+  const name = facts.name;
+  return {
+    meta,
+    fileId: facts.fileId,
+    name,
+    type,
+    bytes,
+    isText: TEXT_TYPES.test(type) || Boolean(name && TEXT_EXTENSIONS.test(name)),
+  };
+}
+
+/** The name a file gets in the private files directory: `<file id>-<sanitised name>`. */
+export function savedFileName(fileId: string, name: string | undefined): string {
+  return `${fileId.replace(/[^A-Za-z0-9_-]/g, '_')}-${(name ?? 'file').replace(/[^\w.-]+/g, '_').replace(/^\.+/, '_')}`.slice(
+    0,
+    180,
+  );
+}
+
+/** Writes decrypted bytes into `<dataDir>/files` (0700, marked for `purge`) as a 0600 file; returns its path. */
+export async function saveToFilesDir(
+  app: App,
+  file: Pick<DownloadedFile, 'fileId' | 'name' | 'bytes'>,
+): Promise<string> {
+  if (app.config.ephemeral) throw new ToolError('ephemeral', 'Ephemeral mode never writes decrypted files to disk.');
+  const dir = app.filesDir;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, FILES_MARKER), 'Created by rc-mcp; `rc-mcp purge` deletes this directory.\n', {
+    mode: 0o600,
+  });
+  const target = join(dir, savedFileName(file.fileId, file.name));
+  await writePrivateFile(target, file.bytes);
+  return target;
+}
+
+/** Writes a 0600 file (also when it already existed); never leaves a partial file behind. */
+export async function writePrivateFile(target: string, bytes: Uint8Array | string): Promise<void> {
+  // fs/promises writes in slices; writeFileSync refuses buffers above 2^31 - 1 bytes.
+  try {
+    await writeFile(target, bytes, { mode: 0o600 });
+    await chmod(target, 0o600);
+  } catch (error) {
+    await rm(target, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** The `get_file` tool: text and images inline, other files saved (or inline in ephemeral mode). */
+export async function getFile(
+  app: App,
+  args: { file_id?: string; message_id?: string; max_inline_bytes?: number },
+  signal?: AbortSignal,
+): Promise<FileResult> {
+  const file = await downloadFile(
+    app,
+    args,
+    signal,
+    app.config.ephemeral
+      ? { maxBytes: MAX_EPHEMERAL_BINARY_BYTES, tooLarge: (max) => ephemeralTooLarge(`larger than ${max} bytes`) }
+      : {},
+  );
+  const { meta, bytes, type } = file;
   const maxInline = args.max_inline_bytes ?? 256 * 1024;
-  const isText = TEXT_TYPES.test(type) || Boolean(facts.name && TEXT_EXTENSIONS.test(facts.name));
-  if (isText && bytes.length <= maxInline) {
+  if (file.isText && bytes.length <= maxInline) {
     return { meta: { ...meta, inline: true }, text: new TextDecoder('utf-8').decode(bytes) };
   }
   const base64 = () => Buffer.from(bytes).toString('base64');
@@ -692,26 +765,16 @@ export async function getFile(
     if (bytes.length > MAX_EPHEMERAL_BINARY_BYTES) throw ephemeralTooLarge(`${bytes.length} bytes`);
     return { meta: { ...meta, inline: true }, blob: { data: base64(), mimeType: type } };
   }
-  const dir = app.filesDir;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, FILES_MARKER), 'Created by rc-mcp; `rc-mcp purge` deletes this directory.\n', {
-    mode: 0o600,
-  });
-  const safeName =
-    `${facts.fileId.replace(/[^A-Za-z0-9_-]/g, '_')}-${(facts.name ?? 'file').replace(/[^\w.-]+/g, '_').replace(/^\.+/, '_')}`.slice(
-      0,
-      180,
-    );
-  const target = join(dir, safeName);
   signal?.throwIfAborted();
-  // fs/promises writes in slices; writeFileSync refuses buffers above 2^31 - 1 bytes. Never leave a partial file.
-  try {
-    await writeFile(target, bytes, { mode: 0o600 });
-  } catch (error) {
-    await rm(target, { force: true }).catch(() => undefined);
-    throw error;
-  }
-  return { meta: { ...meta, inline: false, saved_to: target } };
+  return { meta: { ...meta, inline: false, saved_to: await saveToFilesDir(app, file) } };
+}
+
+function ephemeralTooLarge(size: string): ToolError {
+  return new ToolError(
+    'file-too-large',
+    `The file is ${size}; in ephemeral mode files are only returned inline (limit ${MAX_EPHEMERAL_BINARY_BYTES}).`,
+    'Disable RC_MCP_EPHEMERAL to have large files saved to the private data directory.',
+  );
 }
 
 export async function getUser(app: App, args: { username?: string; user_id?: string }) {

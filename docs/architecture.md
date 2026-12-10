@@ -6,21 +6,23 @@ full-text index of the plaintext in SQLite.
 
 - **Decisions:** ADR [0001](adr/0001-architecture.md) (overall architecture), [0002](adr/0002-node-sqlite.md) (SQLite),
   [0003](adr/0003-ground-truth-testing.md) (testing), [0004](adr/0004-read-only-and-suggested-keys.md) (read-only
-  surface and key handling).
+  surface and key handling), [0005](adr/0005-cli-mirrors-mcp-tools.md) (CLI commands for the tools).
 - **Crypto formats:** [e2ee-protocol.md](e2ee-protocol.md).
 
 ## Module map
 
 | Module | Responsibility |
 | --- | --- |
-| `src/cli/main.ts` | `rc-mcp` entry point (commander). Sets `umask 077`. Commands: `serve` (default), `doctor`, `sync`, `search`, `export`, `purge`. Maps errors to exit codes. |
+| `src/cli/main.ts` | `rc-mcp` entry point. Sets `umask 077`, installs the last-resort error handlers and passes the real dependencies to `buildProgram`. |
+| `src/cli/program.ts` | `buildProgram(deps)`: every command (commander). `serve` (default); one command per MCP tool with the same options and `--json` payload (`rooms`, `messages`, `thread`, `message`, `search`, `sync`, `file`, `user`); `doctor`, `export`, `purge`. Maps errors to messages and exit codes. Dependencies (app factory, output, exit) are injected for tests. |
+| `src/cli/render.ts` | Compact text output of the tool commands; `forCli` rewrites tool names in hints and notes into commands. |
 | `src/cli/doctor.ts` | Checks config, server, token, E2EE key state and per-room readability, without printing secrets. |
 | `src/cli/export.ts` | Writes a room or thread as Markdown. |
 | `src/cli/output.ts` | **The only module that writes to stdout**, used only by non-`serve` commands. |
 | `src/config.ts` | Configuration from environment variables and an optional JSON file that must be mode 0600 (`RC_MCP_CONFIG` or `$XDG_CONFIG_HOME/rc-mcp/config.json`). Environment variables override the file. Registers secrets with the logger. |
 | `src/logger.ts` | JSON-lines logger that writes **only to stderr**. Scrubs secrets by key name and by value. |
 | `src/version.ts` | `VERSION`, `USER_AGENT`. |
-| `src/app.ts` | Wiring: `RcClient`, lazy `E2eeSession`, `IndexStore`, `Syncer`. Room-list refresh with a max age. `soft()`: optional network work that degrades to the local index, with a 30 s circuit breaker. The interactive client profile used by `serve`. |
+| `src/app.ts` | Wiring: `RcClient`, lazy `E2eeSession`, `IndexStore`, `Syncer`. Room-list refresh with a max age; the refresh and global-sync times are kept in the index's `meta` table. `soft()`: optional network work that degrades to the local index, with a 30 s circuit breaker. The interactive client profile used by `serve`. |
 | `src/index.ts` | Programmatic API (re-exports). |
 | `src/rc-api/client.ts` | `RcClient`: `get()` for allowlisted endpoints only; `download()` for `/file-upload/...`; `serverInfo()`; `paginate()`. Handles rate limits, retries and timeouts, and records the server clock (`serverNow`). |
 | `src/rc-api/schemas.ts` | zod schemas for every response, the `ENDPOINTS` allowlist, and `FORBIDDEN_ENDPOINTS` with the reason for each. |
@@ -109,7 +111,10 @@ subscription:
   - `e2ee-unavailable`: no password, wrong password, or no keys on the account.
 - Rooms the user is no longer subscribed to are removed, together with their messages (`retainRooms`).
 
-The app refreshes the room list at most once per 60 s. `list_rooms` without a filter uses 15 s.
+The app refreshes the room list at most once per 60 s. `list_rooms` without a filter uses 15 s. The time of the
+last refresh, and of the last `syncAll` (which refreshes the room list first and therefore counts as one), are
+stored in the `meta` table rather than in memory, so consecutive CLI commands, each a new process, and a running
+server share them instead of each spending rate-limited calls on the same refresh (ADR 0005).
 
 ### Per-room cursors (`sync_state`)
 
@@ -341,12 +346,15 @@ The table has indexes on `(rid, ts)`, `(tmid, ts)` and `username`, and a partial
   before the tool runs. That error is plain text (`MCP error -32602: Input validation error: …`) with
   `isError: true`, not the JSON shape above.
 
-**CLI** (`src/cli/main.ts`):
+**CLI** (`src/cli/program.ts`):
 
-- Configuration errors exit with code 2. Other errors exit with code 1, printing the message and hint to stderr.
+- Configuration errors exit with code 2. Other errors exit with code 1, printing `rc-mcp: <message> [<code>]` and
+  the hint (`→ …`, tool names rewritten into commands) to stderr, and nothing to stdout. The codes are the tools'
+  codes, plus `output-required` when `file` would have to save a file in ephemeral mode.
 - `doctor` exits with code 1 only when a check fails; warnings do not change the exit code. `sync` exits with
   code 1 when a room failed.
-- Numeric options must be positive integers.
+- Numeric options must be integers within the matching tool's limits (`sync --max-messages`: any positive
+  integer; `file --max-inline-bytes`: zero or more). Usage errors exit with code 1.
 - Uncaught exceptions and unhandled rejections are logged and exit with code 1.
 
 ## Logging and the stdout rule

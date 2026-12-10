@@ -7,7 +7,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Every MCP tool is now also a CLI command, so agents with a shell can read Rocket.Chat without an MCP connection:
+  `rc-mcp rooms`, `messages`, `thread`, `message`, `file` and `user`, next to the existing `search` and `sync`.
+  They take the same options as the tools. Their default output is compact text: every message line carries its
+  `id=`, times are UTC, and when there is more to read the exact follow-up command is printed (for example
+  `older: rc-mcp messages <room> --before <cursor>`). `--json` prints exactly what the MCP tool returns. Errors
+  go to stderr as `rc-mcp: <message> [<code>]` with a hint that names CLI commands, not tools.
+- `rc-mcp search` takes `-t, --thread <id|url>` and `--server` / `--no-server` (`thread_id` and
+  `include_server_search` of the tool).
+- `rc-mcp file` prints a text attachment as-is (so it can be redirected), saves other files to the private files
+  directory like `get_file`, or writes the decrypted file to `-o <path>` (mode 0600). In ephemeral mode it never
+  saves, and a file that isn't printable text needs `-o` (`output-required`).
+- A Claude Code skill, `skills/rocketchat/SKILL.md`, that teaches Claude to use the CLI. It ships in the npm package.
+
 ### Changed
+
+- The time of the last room-list refresh and of the last sync of all rooms is stored in the index instead of in
+  memory. Consecutive CLI commands and a running `rc-mcp serve` share it, so they no longer each refresh the room
+  list or re-sync all rooms, which used up Rocket.Chat's rate limit. A sync of all rooms also counts as a
+  room-list refresh.
+- `rc-mcp` errors include the error code (`rc-mcp: <message> [<code>]`), and their hints name CLI commands.
+- `rc-mcp search` text output shows each result's room, author, `id=` and thread facts on one line.
+- `get_file` sets a saved file to mode 0600 also when a file of that name already existed.
 
 - The ground-truth run takes about a minute and a half instead of ten and records what the real client shows for
   every message in the room, not only those it reached by scrolling up: the fixture generator walks the virtualized

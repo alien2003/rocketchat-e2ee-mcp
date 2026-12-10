@@ -456,6 +456,18 @@ export class IndexStore {
     return { rooms, ...(({ total, undecryptable }) => ({ messages: total, undecryptable }))(this.countMessages()) };
   }
 
+  /** Small persistent key/value state (the `meta` table), shared by every process using this index. */
+  getMeta(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as Row | undefined;
+    return row ? String(row.value) : undefined;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
+  }
+
   close(): void {
     this.db.close();
   }

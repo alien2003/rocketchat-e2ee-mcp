@@ -28,7 +28,7 @@ All tooling comes from mise (`.mise.toml`). Setup: `mise install && mise run set
 | `mise run lint` / `mise run lint:fix` | Biome check / apply fixes and formatting. |
 | `mise run build` | `tsc -p tsconfig.build.json` into `dist/`. |
 | `mise run dev` | `node --watch src/cli/main.ts serve`. |
-| `node src/cli/main.ts <cmd>` | Run the CLI from source (`serve`, `doctor`, `sync`, `search`, `export`, `purge`). |
+| `node src/cli/main.ts <cmd>` | Run the CLI from source (`serve`; the tool commands `rooms`, `messages`, `thread`, `message`, `search`, `sync`, `file`, `user`; `doctor`, `export`, `purge`). |
 | `mise run rc:up` / `rc:down` / `rc:logs` | Compose stack (Rocket.Chat + MongoDB). See "Shared stack" below. |
 | `mise run test:integration` | Needs the stack and a recorded ground-truth run (`rc:up`, then `test:ground-truth` once). Uses alice, bob, carol and the admin `rcadmin`. |
 | `mise run test:ground-truth` | Drives the real web client (Playwright) against the stack, then decrypts the capture. |
@@ -54,7 +54,8 @@ src/
                      keyring, content, message, file, encoding (Latin-1 / base64), ejson, errors (failure reasons)
   index/             node:sqlite + FTS5 store (db.ts schema, store.ts upserts), convert.ts, sync.ts
   mcp/               server.ts (tools, resources, error mapping), operations.ts, format.ts, stdio.ts
-  cli/               main.ts (commander), doctor.ts, export.ts, output.ts (the only stdout writer)
+  cli/               main.ts (entry, wires real deps), program.ts (every command; deps injected so tests drive it),
+                     render.ts (text output), doctor.ts, export.ts, output.ts (the only stdout writer)
 test/
   unit/              offline; the default test layer
   integration/       against the compose stack
@@ -62,6 +63,7 @@ test/
   fixtures/<x.y.z>/  committed real-client capture (rest/, mongo/, files/, plain/, expected.json)
   fixtures/upstream/ legacy-v1.json, Rocket.Chat's own legacy test vectors (MIT)
   support/           fixture-suite.ts (shared assertions), fake-rc.ts, bootstrap.ts, stack.ts
+skills/rocketchat/   Claude Code skill (SKILL.md) for using the CLI; shipped in the npm package
 scripts/             compose.sh, rc-bootstrap.ts, generate-fixtures.ts, extract-upstream-vectors.ts, stack-env.ts
 docker/compose.yaml  disposable Rocket.Chat $RC_VERSION + MongoDB 8.0 (replica set rs0)
 docs/adr/            architecture decision records
@@ -85,9 +87,14 @@ docs/adr/            architecture decision records
 ## Gotchas
 
 - **stdout rule.** Only `src/cli/output.ts` may touch `process.stdout`, and only non-`serve` commands import it
-  (lazily, inside their action). `test/unit/stdout-guard.test.ts` checks this statically (no `console.*` in `src/`, no
-  `process.stdout` outside `output.ts`, `main.ts` must not import `output.ts` at top level) and dynamically (spawns
-  `rc-mcp serve`, requires every stdout line to be JSON-RPC). Diagnostics go to stderr.
+  (lazily, through `deps.output()` in `program.ts`). `test/unit/stdout-guard.test.ts` checks this statically (no
+  `console.*` in `src/`, no `process.stdout` outside `output.ts`, `main.ts` / `program.ts` / `render.ts` must not
+  import `output.ts` at top level) and dynamically (spawns `rc-mcp serve`, requires every stdout line to be
+  JSON-RPC). Diagnostics go to stderr.
+- **CLI mirrors the tools.** Each MCP tool in `src/mcp/server.ts` has a command in `src/cli/program.ts` with the
+  same options, limits and `--json` payload; `test/unit/cli/commands.test.ts` checks the parity. Add or change
+  both together. Hints and notes written for the tools are rewritten for the CLI by `forCli` in `render.ts`; a
+  test fails if one names a tool that `forCli` does not translate.
 - **No circular crypto tests.** Never encrypt with our code to test our decryption: a misread format would pass on
   both sides. Use `test/fixtures/<version>/`, `test/fixtures/upstream/legacy-v1.json` or a fresh capture; for
   negative tests, damage those artifacts. `src/e2ee` deliberately has no encrypt side. If a case is not covered,

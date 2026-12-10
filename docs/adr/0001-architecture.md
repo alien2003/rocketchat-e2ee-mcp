@@ -34,7 +34,8 @@ src/
                              encrypted uploads; a per-room keyring; explicit failure reasons
   index/                     node:sqlite + FTS5 store of decrypted messages, per-room sync cursors
   mcp/                       @modelcontextprotocol/sdk server over stdio: tools, resources, error mapping
-  cli/                       commander-based `rc-mcp` (serve | doctor | sync | search | export | purge)
+  cli/                       commander-based `rc-mcp`: serve, one command per MCP tool (ADR 0005), doctor,
+                             export, purge
 ```
 
 Data flow: `rc-api` fetches raw documents -> `e2ee` turns them into `{ message, decryption }` (state plaintext |

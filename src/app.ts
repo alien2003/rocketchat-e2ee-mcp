@@ -20,6 +20,9 @@ export type RcApi = Pick<RcClient, 'get' | 'serverNow' | 'download' | 'serverInf
 
 /** After a connectivity failure, read paths skip network work for this long and serve the local index. */
 const CIRCUIT_MS = 30_000;
+/** `meta` keys for the shared staleness timestamps. */
+const ROOMS_REFRESHED_KEY = 'rooms_refreshed_at';
+const GLOBAL_SYNC_KEY = 'last_global_sync_at';
 
 export interface AppOptions {
   config: Config;
@@ -50,10 +53,8 @@ export class App {
   private syncerPromise: Promise<Syncer> | undefined;
   private refreshPromise: Promise<void> | undefined;
   private readonly pageSize: number | undefined;
-  private roomsRefreshedAt = 0;
   private failureAt = 0;
   private lastFailure: string | undefined;
-  lastGlobalSyncAt = 0;
 
   constructor(options: AppOptions) {
     this.config = options.config;
@@ -69,6 +70,33 @@ export class App {
     const { db, path } = openDatabase({ dataDir: options.config.dataDir, ephemeral: options.config.ephemeral });
     this.store = new IndexStore(db);
     this.dbPath = path;
+  }
+
+  /**
+   * When the room list was last refreshed and when every room was last synced, in epoch ms. Stored in the index
+   * (not in memory) so separate processes sharing it, such as consecutive CLI commands and the MCP server, do not
+   * each repeat the same REST calls and run into Rocket.Chat's rate limits.
+   */
+  private get roomsRefreshedAt(): number {
+    return Number(this.store.getMeta(ROOMS_REFRESHED_KEY) ?? 0) || 0;
+  }
+
+  private set roomsRefreshedAt(ms: number) {
+    this.store.setMeta(ROOMS_REFRESHED_KEY, String(ms));
+  }
+
+  /** Records a finished sync of all rooms that started at `startedAt`; it refreshed the room list first. */
+  recordGlobalSync(startedAt: number): void {
+    this.lastGlobalSyncAt = startedAt;
+    if (startedAt > this.roomsRefreshedAt) this.roomsRefreshedAt = startedAt;
+  }
+
+  get lastGlobalSyncAt(): number {
+    return Number(this.store.getMeta(GLOBAL_SYNC_KEY) ?? 0) || 0;
+  }
+
+  set lastGlobalSyncAt(ms: number) {
+    this.store.setMeta(GLOBAL_SYNC_KEY, String(ms));
   }
 
   get siteUrl(): string {

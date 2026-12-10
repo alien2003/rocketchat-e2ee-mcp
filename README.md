@@ -3,8 +3,8 @@
 A read-only [MCP](https://modelcontextprotocol.io) server and CLI (`rc-mcp`) that lets Claude Code browse and
 search a Rocket.Chat workspace, **including end-to-end encrypted (E2EE) rooms**. It decrypts on your machine with
 your own keys (personal access token + E2EE password), the same way the official web client does, keeps a local
-full-text index, and exposes rooms, threads, messages and files as MCP tools. It cannot send, edit, react, mark as
-read or accept keys.
+full-text index, and exposes rooms, threads, messages and files as MCP tools and as the same commands on the
+command line, for agents that prefer a shell. It cannot send, edit, react, mark as read or accept keys.
 
 [![CI](https://github.com/alien2003/rocketchat-e2ee-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/alien2003/rocketchat-e2ee-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -85,7 +85,9 @@ Claude Code ──▶ LLM provider (receives whatever the tools return)
 - **Incremental:** `chat.syncMessages` returns new, edited and deleted messages, one call per changed room. Rooms
   whose last update did not move are skipped. Rocket.Chat purges its deletion log after 30 days, so a room whose
   cursor is older than 29 days gets a full resync.
-- **Freshness:** there is no websocket and no background polling. Data syncs when a tool needs it:
+- **Freshness:** there is no websocket and no background polling. Data syncs when a tool or CLI command needs it.
+  When the room list was last refreshed and when all rooms were last synced is recorded in the index, so the
+  intervals below hold across separate CLI commands and the server:
   - `get_messages` and `get_thread` refresh a room whose last sync is older than 60 s. `get_messages` returns
     only history that the index holds without gaps; paging back with `before` backfills older messages as needed.
   - `search` with `rooms` refreshes those rooms the same way. Without `rooms`, it syncs changed rooms at most
@@ -117,8 +119,8 @@ Design: [docs/architecture.md](docs/architecture.md), the decision records start
 > plaintext ends up: **a file on your disk** and **your LLM provider**. Read this section before you point it at
 > a real workspace.
 
-**Decrypted text goes to your LLM provider.** Every message, thread or file a tool returns becomes part of the
-conversation. It is sent to the model provider your MCP client uses, and it sits in anything that client stores
+**Decrypted text goes to your LLM provider.** Every message, thread or file a tool (or a CLI command run by an
+agent) returns becomes part of the conversation. It is sent to the model provider your MCP client uses, and it sits in anything that client stores
 itself. That widens the E2EE trust boundary for **every participant** of every room you read, and those people did
 not opt in. Get the consent of the people in those rooms, follow your organisation's policy on confidential data and
 AI tools, and leave out rooms where that isn't settled. Don't use it on rooms whose members expect their messages to
@@ -142,8 +144,10 @@ stay on their devices.
   - normal mode: saved (0600) to `<dataDir>/files/` (0700), and the path is returned; `rc-mcp purge` removes
     them;
   - ephemeral mode: returned inline as an MCP embedded resource (up to 10 MiB), never written to disk.
-- `rc-mcp export` writes plaintext Markdown to stdout, or with `-o` to a file that it sets to mode 0600, also
-  when the file already existed.
+- `rc-mcp file` prints text files and saves other files to `<dataDir>/files/` like `get_file` (in ephemeral mode
+  it saves nothing and needs `-o`).
+- `rc-mcp export` writes plaintext Markdown to stdout, and `rc-mcp file` writes the decrypted file to stdout. With
+  `-o`, both write to a file that they set to mode 0600, also when the file already existed.
 
 **Never stored:**
 
@@ -504,49 +508,114 @@ A message the account can't decrypt:
 
 ## CLI
 
-Every CLI command uses the same configuration as the server. The command is `rc-mcp` after
+Every MCP tool is also a CLI command with the same options. An agent that has a shell (Claude Code's Bash tool,
+scripts, CI) can therefore read Rocket.Chat without an MCP connection: there are no tool schemas in its context,
+the output is compact text rather than pretty-printed JSON, and it can pipe the output through `grep`, `head` or
+`jq`. The CLI uses the same configuration, index and E2EE handling as the server. The command is `rc-mcp` after
 `npm install -g rocketchat-e2ee-mcp`. Otherwise run `npx -y rocketchat-e2ee-mcp <command>`, or
 `node dist/cli/main.js <command>` from a source build.
 
 ```text
 rc-mcp [serve]                       MCP server over stdio (the default command)
-rc-mcp doctor [--json]               connectivity, token, E2EE key state, unreadable rooms and why
-rc-mcp sync [room] [--full] [--max-messages <n>] [--json]
+
+rc-mcp rooms [filter] [-t, --type <type>] [-e, --encrypted] [-n, --limit <n>] [--json]
+rc-mcp messages <room> [--before <date>] [--after <date>] [-n, --limit <n>] [--threads] [--json]
+rc-mcp thread <id|url> [-n, --limit <n>] [--json]
+rc-mcp message <id|url> [--no-quotes] [--json]
 rc-mcp search <query...> [-r, --room <room...>] [-f, --from <user...>] [--after <date>] [--before <date>]
-                         [-n, --limit <n>] [--no-refresh] [--json]
+                         [-t, --thread <id|url>] [-n, --limit <n>] [--server | --no-server] [--no-refresh] [--json]
+rc-mcp sync [room] [--full] [--max-messages <n>] [--json]
+rc-mcp file [file_id] [-m, --message <id|url>] [-o, --output <path>] [--max-inline-bytes <n>] [--json]
+rc-mcp user <username> [--id] [--json]
+
+rc-mcp doctor [--json]               connectivity, token, E2EE key state, unreadable rooms and why
 rc-mcp export <room> [-t, --thread <id>] [--since <date>] [--until <date>] [--format md] [-o, --output <file>]
 rc-mcp purge [-y, --yes]
 rc-mcp --version | --help
 ```
 
-| Command | Notes |
-| --- | --- |
-| `serve` | Speaks MCP over stdio and logs only to stderr. Answers `initialize` right away, then unlocks keys and loads rooms in the background. |
-| `doctor` | Never prints secrets. Exit code 1 means a check failed; warnings alone exit with 0. |
-| `sync` | Without `room`, syncs all rooms that changed. Without `--max-messages` it backfills each room's whole history (the `sync` tool stops at 2000 messages per room per call). `--max-messages` limits backfill per room for this run; repeat until no room says `(history incomplete)`. `--full` discards the local copy and re-indexes. Exits with 1 if any room failed. |
-| `search` | Put the query words before the options, because `-r` and `-f` take several values. By default it syncs stale rooms first; `--no-refresh` skips that and searches what is already indexed. |
-| `export` | Markdown with dates and authors, for a room or for one thread of that room (`-t <root id>`). For encrypted rooms the header includes a warning line. `-o` writes the file with mode 0600, also when it already existed. |
-| `purge` | Deletes `index.sqlite` and its `-wal` / `-shm` files in the data dir, and `files/` only if it carries rc-mcp's marker file `.rc-mcp-files`. Also works while `RC_MCP_EPHEMERAL` is set. Asks for confirmation; without a terminal it needs `--yes`. Doesn't need credentials and never contacts Rocket.Chat. |
+| Command | MCP tool | Notes |
+| --- | --- | --- |
+| `rooms` | `list_rooms` | One line per room: name, type, `encrypted key=<status>`, `id=`, last activity and `indexed=<n>` (`<n>+` while older history is not indexed yet). |
+| `messages` | `get_messages` | Newest page first by default, oldest first within the page. When there is more, the last line is the exact command for the previous page (`older: rc-mcp messages <room id> --before <cursor> …`). `--threads` = `include_thread_replies`. |
+| `thread` | `get_thread` | Accepts the root id, any reply id or a pasted thread/message URL. Prints the root with its permalink, then every reply in order. |
+| `message` | `get_message` | Accepts an id or a permalink. Quoted messages are resolved and printed below it unless `--no-quotes`. |
+| `search` | `search` | Put the query words before the options, because `-r` and `-f` take several values. By default it syncs stale rooms first; `--no-refresh` skips that and searches what is already indexed. `--server` / `--no-server` set `include_server_search` (default: only with `--room`). |
+| `sync` | `sync` | Without `room`, syncs all rooms that changed. Without `--max-messages` it backfills each room's whole history (the `sync` tool stops at 2000 messages per room per call). `--max-messages` limits backfill per room for this run; repeat until no room says `(history incomplete)`. `--full` discards the local copy and re-indexes. Exits with 1 if any room failed. |
+| `file` | `get_file` | Identify the file by `file_id`, by `--message`, or both. A text file up to `--max-inline-bytes` (default 262144) is printed as-is on stdout, with a one-line description on stderr, so `rc-mcp file <id> > notes.md` works. Any other file is saved (0600) to `<dataDir>/files/` and its path is printed; an agent can then open it, for example an image. `-o` writes the decrypted file to a path of your choice instead (mode 0600, also when it already existed). In ephemeral mode nothing is saved, so a file that isn't printable text needs `-o`. |
+| `user` | `get_user` | A username, with or without `@`; with `--id`, a user id. |
+| `serve` | — | Speaks MCP over stdio and logs only to stderr. Answers `initialize` right away, then unlocks keys and loads rooms in the background. |
+| `doctor` | — | Never prints secrets. Exit code 1 means a check failed; warnings alone exit with 0. |
+| `export` | — | Markdown with dates and authors, for a room or for one thread of that room (`-t <root id>`). For encrypted rooms the header includes a warning line. `-o` writes the file with mode 0600, also when it already existed. |
+| `purge` | — | Deletes `index.sqlite` and its `-wal` / `-shm` files in the data dir, and `files/` only if it carries rc-mcp's marker file `.rc-mcp-files`. Also works while `RC_MCP_EPHEMERAL` is set. Asks for confirmation; without a terminal it needs `--yes`. Doesn't need credentials and never contacts Rocket.Chat. |
 
-Numeric options (`--max-messages`, `-n`) must be positive integers.
+- **`--json`** prints exactly what the MCP tool returns (see [Tools](#tools)); for `file` it is the metadata plus
+  `text` or `saved_to`. Without it, the output is plain text: every message line carries its `id=`, so you can
+  pass it to `thread`, `message` or `file`. Times are UTC, and undecryptable messages show
+  `[undecryptable: <reason>]` and a hint instead of text.
+- **Arguments** work as they do in the tools: rooms by id, name, display name or `@username`, messages and threads
+  by id or pasted URL, and [dates](#tools) in ISO 8601. Numeric options are integers within the tool's limits (for
+  example `messages -n` 1–200); anything else is a usage error.
+- **Staleness is shared.** Each command is a separate process, so the time of the last room-list refresh and the
+  last sync of all rooms is kept in the index. Consecutive commands, and a running `serve`, then skip work done
+  less than a minute (room list) or five minutes (all rooms) ago, instead of spending Rocket.Chat's rate limit
+  again. In ephemeral mode the index lives in memory, so every command starts cold: prefer a persistent data dir
+  for CLI use.
+- **Errors** go to stderr as `rc-mcp: <message> [<code>]`, followed by `→ <hint>` with CLI commands in place of
+  tool names. The codes are the tools' error codes, plus `output-required` from `file`. Nothing is printed on
+  stdout.
 
 ```sh
 rc-mcp sync                                   # bring the index up to date
 rc-mcp search postgres failover -r handbook -n 5
+rc-mcp thread https://chat.example.com/group/handbook/thread/Zd97mTM23F4efdEg8
+rc-mcp messages handbook -n 50 --after 2026-10-01
+rc-mcp file -m tRqkB7n8AYzp3tHjw > notes.txt
 rc-mcp export handbook -t Zd97mTM23F4efdEg8 -o runbook.md
 ```
 
+`rc-mcp search deploy runbook` prints:
+
 ```text
-2026-10-15 20:23  handbook  Alice Anders (@alice)
+[2026-10-15 21:28] handbook · Alice Anders (@alice) · id=Zd97mTM23F4efdEg8 · 2 replies
   «Deploy» «runbook»: run `make «deploy»` from the release branch, then check /healthz on every node.
   https://chat.example.com/group/handbook?msg=Zd97mTM23F4efdEg8
-1 result(s)
+1 result(s); index: 19 messages in 3 rooms; times in UTC
 ```
 
-The output above is from `rc-mcp search deploy runbook`.
+and `rc-mcp thread Zd97mTM23F4efdEg8`:
 
-Exit codes: `0` success, `1` error (also a failed `doctor` check or a room that failed in `sync`), `2`
-configuration error.
+```text
+# Thread Zd97mTM23F4efdEg8 in handbook (private-group, encrypted, key ok) id=6ad1459708d9d91a69c55ade
+2 replies; times in UTC
+
+[2026-10-15 21:28] Alice Anders (@alice) · id=Zd97mTM23F4efdEg8 · 2 replies
+  Deploy runbook: run `make deploy` from the release branch, then check /healthz on every node.
+  https://chat.example.com/group/handbook?msg=Zd97mTM23F4efdEg8
+
+[2026-10-15 21:29] Bob Brown (@bob) · id=zZNBZ73mGsB2XQTC4
+  Thread reply: remember to bump the version in package.json before `make deploy`.
+
+[2026-10-15 21:31] Bob Brown (@bob) · id=jwxGoueDzd852eANq
+  Post-reset thread reply (bob): version bump is now automated by CI.
+```
+
+### Using the CLI from an agent
+
+[`skills/rocketchat/SKILL.md`](skills/rocketchat/SKILL.md) is a [Claude Code skill](https://docs.claude.com/en/docs/claude-code/skills)
+that teaches Claude to read Rocket.Chat with these commands. Install it for your user (or copy it into a project's
+`.claude/skills/`), make sure the `RC_*` variables or `RC_MCP_CONFIG` are set in the environment Claude Code starts
+in, and `rc-mcp` is on the `PATH`:
+
+```sh
+mkdir -p ~/.claude/skills && cp -r skills/rocketchat ~/.claude/skills/
+```
+
+The npm package ships the same directory (`$(npm root -g)/rocketchat-e2ee-mcp/skills/rocketchat`). The CLI and
+the MCP server can be used side by side; they share the index.
+
+Exit codes: `0` success, `1` error (also a failed `doctor` check, a room that failed in `sync`, or a usage error
+such as an unknown option), `2` configuration error.
 
 ## Configuration
 

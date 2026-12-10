@@ -6,7 +6,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../../src/app.ts';
 import { type Config, loadConfig } from '../../../src/config.ts';
 import { MAX_DECRYPT_BYTES } from '../../../src/e2ee/file.ts';
@@ -82,9 +82,15 @@ describe('review regressions', () => {
     const { app, rc } = makeApp();
     await syncRooms(app, {});
     rc.down = true;
-    const res = await search(app, { query: 'runbook', rooms: [rc.expected.rooms.group.rid] });
-    expect(res.count).toBeGreaterThan(0);
-    expect(res.notes?.join(' ')).toMatch(/local index/);
+    // Two minutes later the room list and the room are stale, so the read paths need the network.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 120_000 });
+    try {
+      const res = await search(app, { query: 'runbook', rooms: [rc.expected.rooms.group.rid] });
+      expect(res.count).toBeGreaterThan(0);
+      expect(res.notes?.join(' ')).toMatch(/local index/);
+    } finally {
+      vi.useRealTimers();
+    }
     const page = await getMessages(app, { room: rc.expected.rooms.group.name, limit: 5 });
     expect(page.messages.length).toBe(5);
     const thread = await getThread(app, { thread_id: label(rc, 'M1-plain').msgId });

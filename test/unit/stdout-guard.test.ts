@@ -34,11 +34,16 @@ describe('stdout guard (static)', () => {
   });
 
   it('the serve code path never imports the CLI output module', () => {
-    const servePath = files.filter((f) => !f.includes(`${join('src', 'cli')}`) || f.endsWith('main.ts'));
+    // main.ts statically imports program.ts, which statically imports render.ts: all three load for `serve`.
+    const entry = ['main.ts', 'program.ts', 'render.ts'].map((f) => join('src', 'cli', f));
+    const servePath = files.filter((f) => !f.includes(`${join('src', 'cli')}`) || entry.some((e) => f.endsWith(e)));
+    expect(servePath.filter((f) => entry.some((e) => f.endsWith(e)))).toHaveLength(entry.length);
     const offenders = servePath.filter((f) => {
       const src = readFileSync(f, 'utf8');
-      // main.ts only imports output.ts lazily inside non-serve commands.
-      return f.endsWith('main.ts') ? /^import .*output\.ts/m.test(src) : /output\.ts/.test(src);
+      // The CLI entry modules only import output.ts lazily (`import('./output.ts')`) inside non-serve commands.
+      return entry.some((e) => f.endsWith(e))
+        ? /^\s*import\s[^(]*output\.ts/m.test(src) || /^\s*export\s.*from\s+['"].*output\.ts/m.test(src)
+        : /output\.ts/.test(src);
     });
     expect(offenders.map((f) => relative(REPO_ROOT, f))).toEqual([]);
   });

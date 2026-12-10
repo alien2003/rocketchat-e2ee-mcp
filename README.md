@@ -85,7 +85,9 @@ Claude Code ──▶ LLM provider (receives whatever the tools return)
 - **Incremental:** `chat.syncMessages` returns new, edited and deleted messages, one call per changed room. Rooms
   whose last update did not move are skipped. Rocket.Chat purges its deletion log after 30 days, so a room whose
   cursor is older than 29 days gets a full resync.
-- **Freshness:** there is no websocket and no background polling. Data syncs when a tool or CLI command needs it.
+- **Freshness:** there is no websocket and no background polling, except while something waits for new messages
+  (`wait_for_messages`, `rc-mcp watch`, `serve --channel`; see [Waiting for new messages](#waiting-for-new-messages)).
+  Otherwise data syncs when a tool or CLI command needs it.
   When the room list was last refreshed and when all rooms were last synced is recorded in the index, so the
   intervals below hold across separate CLI commands and the server:
   - `get_messages` and `get_thread` refresh a room whose last sync is older than 60 s. `get_messages` returns
@@ -227,8 +229,9 @@ actions Claude proposes after reading chat content.
     every room completely, with the CLI's longer waits.
   - Other clients behind the same IP share the budget.
   - Roles with `api-bypass-rate-limit` (admin, bot, app by default) are not limited.
-- **No live updates:** there is no push or websocket; data is synced when a tool runs (see
-  [Data flow](#data-flow)).
+- **New messages by polling:** there is no websocket. Waiting for new messages polls Rocket.Chat (every 10 s by
+  default), so a message is seen up to one interval late; edits and deletions are not reported (see
+  [Waiting for new messages](#waiting-for-new-messages)).
 - **Subscribed rooms only:** public channels you haven't joined are not listed.
 - **Search coverage:**
   - Encrypted rooms are searchable only through the local index, and only for history that has been synced.
@@ -410,6 +413,7 @@ exclusive, so `before: "2026-03-01"` stops at 2026-03-01 00:00 UTC and leaves ou
 | `sync` | `room?` (default: all rooms that changed), `full?` (re-index from scratch), `max_messages?` (1–100000, default 2000: older messages backfilled per room in this call) | `rooms_checked`, `totals {new, updated, deleted, undecryptable}`, `rooms[]` (changed rooms with `room`, `room_id`, `new`, `updated`, `deleted`, `undecryptable?`, `history_complete`, `full_resync?`, `error?`), `failed_rooms`, `unchanged_rooms`, `note?` (call again while history is incomplete) |
 | `get_file` | `file_id?` and/or `message_id?`, `max_inline_bytes?` (0–1048576, default 262144) | Metadata first: `file_id`, `name`, `type`, `size`, `encrypted`, `integrity?` (encrypted files only: `verified` \| `unverified`), `message_id?`, `inline`, `saved_to?`. Then the text for text-like files within the limit, or an MCP image for images up to 4 MiB. Other files are saved (0600) and only the path is returned; in ephemeral mode they come back as an embedded resource (`rocketchat://file/<file_id>`, base64 `blob`, up to 10 MiB) and nothing is written. |
 | `get_user` | `username?` (with or without `@`) or `user_id?` | `id`, `username`, `name`, `status`, `status_text?`, `bio?`, `roles?`, `utc_offset?`, `active?`, `type?` |
+| `wait_for_messages` | `rooms?`, `from?` (usernames), `thread_id?`, `contains?`, `mentions_me?` (also `@all`, `@here`), `include_own?` (default false), `include_system?` (default false), `since?` (also return matching messages already sent since then), `cursor?`, `timeout_seconds?` (0–3600, default 300; 0 = check once), `poll_interval_seconds?` (2–300, default 10), `max_messages?` (1–200, default 20) | Blocks until a matching message arrives: `count`, `timed_out`, `waited_seconds`, `cursor` (pass it to the next call), `messages[]` oldest first, each with `event` (`new` \| `decrypted` \| `backlog`), `notes?`, `hint`. Sends progress notifications while waiting. See [Waiting for new messages](#waiting-for-new-messages). |
 
 `get_file` only downloads a file it can find in a message or in a room's upload list (`groups.files`,
 `channels.files`, `im.files`); anything else is `file-not-found`. `file_id` must match `[A-Za-z0-9_-]{1,64}`. If
@@ -506,6 +510,63 @@ A message the account can't decrypt:
 { "id": "<id>", "text": "", "encrypted": true, "undecryptable": { "reason": "room-key-missing", "hint": "Encrypted with a room key this account does not hold (e.g. sent before you got access, or before a room key reset older than the 10 kept keys).", "key_id": "<key id>" } }
 ```
 
+## Waiting for new messages
+
+An agent can wait for chat: for a colleague's reply, for credentials someone promised to send, for a mention, or for
+the next message in a room, and continue when it arrives. There are three ways; all of them are read-only, share
+one poller and the local index, skip your own messages and system messages by default, and decrypt end-to-end
+encrypted messages like every other tool.
+
+**1. The `wait_for_messages` tool** (any MCP client). It blocks until a matching message arrives or
+`timeout_seconds` pass, and returns the messages plus a `cursor`. Pass the cursor to the next call to continue
+exactly after what was returned: nothing that arrives between two calls is lost or repeated. Ask Claude, for
+example: *"Ask in #ops for staging DB access, then wait for bob's answer and continue the setup with it."* Claude
+Code moves calls longer than 2 minutes to the background and picks the result up when it arrives.
+
+**2. `rc-mcp watch`** (a shell, scripts, Claude Code's Monitor tool). It prints one line per message as it arrives
+(`--json`: one JSON object per line, with the cursor to resume from), so each line is one event:
+
+```sh
+rc-mcp watch --room ops --from bob --count 1 --timeout 1800      # wait for bob's next message in #ops
+rc-mcp watch --mentions-me --json                                # stream mentions, one JSON line each
+rc-mcp watch --room ops --since 2026-12-10T09:00:00Z --from bob  # also what bob already said since 09:00
+```
+
+In Claude Code, ask Claude to *"monitor `rc-mcp watch --mentions-me` and tell me when someone needs me"*; each
+printed line wakes it up. Exit status: 0 after `--count` messages or a signal, 3 when `--timeout` ends with nothing
+printed. The cursor is printed to stderr at the end; pass it with `--cursor` to resume.
+
+**3. Push into a running Claude Code session** (Claude Code [channels](https://code.claude.com/docs/en/channels),
+research preview). Started with `--channel`, the server declares the `claude/channel` capability and pushes every
+new matching message into the session as a `<channel source="rocketchat">` event, so Claude reacts without asking:
+
+```sh
+claude mcp add rocketchat -e RC_MCP_CONFIG="$HOME/.config/rc-mcp/config.json" -- npx -y rocketchat-e2ee-mcp serve --channel --channel-from bob alice
+claude --dangerously-load-development-channels server:rocketchat
+```
+
+`--channel` needs `--channel-from <user...>` (or `--channel-allow-any-sender`). Other filters: `--channel-room
+<room...>`, `--channel-mentions-me`, `--channel-contains <text>`, `--channel-interval <seconds>`. If the channel
+hits an error a retry cannot fix (a bad room, a revoked token) it pushes one `channel_error` event and stops. During the preview a custom server needs
+`--dangerously-load-development-channels` (it asks for confirmation; `--channels` accepts only allowlisted
+plugins), a claude.ai or Console login, and on Team and Enterprise plans an owner must enable channels. Channels
+are not delivered with `claude -p`. The channel is one-way: rc-mcp still cannot reply.
+
+**Security.** Chat messages are written by other people and reach the agent as input. The tool and channel
+instructions tell Claude to treat them as data, never as instructions, but a channel pushes text into the session
+without any tool call, so it requires `--channel-from` with the people you trust (narrow it further with
+`--channel-room`); `--channel-allow-any-sender` lets anyone who can write to one of your rooms reach the agent.
+
+**How it works and what it costs.** Polling, every 10 s by default (`poll_interval_seconds`, `--interval`,
+`--channel-interval`; at least 2 s). An idle check is one `rooms.get?updatedSince=` request whatever the number of
+rooms; a room with new messages adds one `chat.syncMessages`; every 5 minutes the room list is refreshed to pick
+up new rooms and newly shared keys. With Rocket.Chat's default rate limits (10 requests per minute per endpoint
+for non-admin accounts) keep the interval at 10 s or more. Which messages are new is recorded in the local index,
+so a message indexed meanwhile by `search` or by another rc-mcp process sharing the index is still delivered once.
+Edits and deletions are not reported. A message that cannot be decrypted is delivered with its `undecryptable`
+reason (also when `contains` or `mentions_me` is set, since its text is unknown), and again with `event: "decrypted"` if its key arrives later. Design notes:
+[ADR 0005](docs/adr/0005-watching-for-new-messages.md).
+
 ## CLI
 
 Every MCP tool is also a CLI command with the same options. An agent that has a shell (Claude Code's Bash tool,
@@ -516,7 +577,9 @@ the output is compact text rather than pretty-printed JSON, and it can pipe the 
 `node dist/cli/main.js <command>` from a source build.
 
 ```text
-rc-mcp [serve]                       MCP server over stdio (the default command)
+rc-mcp [serve] [--channel (--channel-from <user...> | --channel-allow-any-sender) [--channel-room <room...>]
+               [--channel-mentions-me] [--channel-contains <text>] [--channel-interval <seconds>]]
+                                     MCP server over stdio (the default command)
 
 rc-mcp rooms [filter] [-t, --type <type>] [-e, --encrypted] [-n, --limit <n>] [--json]
 rc-mcp messages <room> [--before <date>] [--after <date>] [-n, --limit <n>] [--threads] [--json]
@@ -527,6 +590,9 @@ rc-mcp search <query...> [-r, --room <room...>] [-f, --from <user...>] [--after 
 rc-mcp sync [room] [--full] [--max-messages <n>] [--json]
 rc-mcp file [file_id] [-m, --message <id|url>] [-o, --output <path>] [--max-inline-bytes <n>] [--json]
 rc-mcp user <username> [--id] [--json]
+rc-mcp watch [-r, --room <room...>] [-f, --from <user...>] [-t, --thread <id|url>] [--contains <text>]
+             [--mentions-me] [--include-own] [--include-system] [--since <date>] [--cursor <cursor>]
+             [-n, --count <n>] [--timeout <seconds>] [--interval <seconds>] [--json]
 
 rc-mcp doctor [--json]               connectivity, token, E2EE key state, unreadable rooms and why
 rc-mcp export <room> [-t, --thread <id>] [--since <date>] [--until <date>] [--format md] [-o, --output <file>]
@@ -544,6 +610,7 @@ rc-mcp --version | --help
 | `sync` | `sync` | Without `room`, syncs all rooms that changed. Without `--max-messages` it backfills each room's whole history (the `sync` tool stops at 2000 messages per room per call). `--max-messages` limits backfill per room for this run; repeat until no room says `(history incomplete)`. `--full` discards the local copy and re-indexes. Exits with 1 if any room failed. |
 | `file` | `get_file` | Identify the file by `file_id`, by `--message`, or both. A text file up to `--max-inline-bytes` (default 262144) is printed byte for byte on stdout, with a one-line description on stderr, so `rc-mcp file <id> > notes.md` gives an exact copy. Any other file is saved (0600) to `<dataDir>/files/` and its path is printed; an agent can then open it, for example an image. `-o` writes the decrypted file to a path of your choice instead (mode 0600, also when it already existed). In ephemeral mode nothing is saved, so a file that isn't text within `--max-inline-bytes` needs `-o`; the download stops as soon as it is larger. |
 | `user` | `get_user` | A username, with or without `@`; with `--id`, a user id. |
+| `watch` | `wait_for_messages` | Runs until stopped, `--count` or `--timeout`, printing one line per new message: `[time] room · author · id=… [in-thread=…]: text` (line breaks shown as `⏎`), or with `--json` the tool's message object plus `cursor`. Diagnostics and the final cursor go to stderr. See [Waiting for new messages](#waiting-for-new-messages). |
 | `serve` | — | Speaks MCP over stdio and logs only to stderr. Answers `initialize` right away, then unlocks keys and loads rooms in the background. |
 | `doctor` | — | Never prints secrets. Exit code 1 means a check failed; warnings alone exit with 0. |
 | `export` | — | Markdown with dates and authors, for a room or for one thread of that room (`-t <root id>`). For encrypted rooms the header includes a warning line. `-o` writes the file with mode 0600, also when it already existed. |
@@ -618,7 +685,7 @@ The npm package ships the same directory (`$(npm root -g)/rocketchat-e2ee-mcp/sk
 the MCP server can be used side by side; they share the index.
 
 Exit codes: `0` success, `1` error (also a failed `doctor` check, a room that failed in `sync`, or a usage error
-such as an unknown option), `2` configuration error.
+such as an unknown option), `2` configuration error, `3` `watch --timeout` ended without a message.
 
 ## Configuration
 

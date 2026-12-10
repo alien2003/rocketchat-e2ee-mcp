@@ -262,7 +262,7 @@ export async function getMessages(
 }
 
 /** Local copy first; otherwise fetch, decrypt and (for subscribed rooms) index it. */
-async function fetchMessage(app: App, id: string): Promise<MessageRecord> {
+export async function fetchMessage(app: App, id: string): Promise<MessageRecord> {
   const local = app.store.getMessage(id);
   if (local) return local;
   const res = await app.client.get('chat.getMessage', { msgId: id });

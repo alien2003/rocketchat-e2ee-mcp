@@ -62,6 +62,7 @@ export class RcClient {
   /** route -> tail of the per-route queue */
   private readonly queues = new Map<string, Promise<unknown>>();
   private lastServerDate: number | undefined;
+  private lastServerDateAt: number | undefined;
   private requestCount = 0;
 
   constructor(options: RcClientOptions) {
@@ -81,6 +82,11 @@ export class RcClient {
   /** Server clock from the most recent `Date` response header (ms), used as a sync watermark. */
   get serverNow(): number | undefined {
     return this.lastServerDate;
+  }
+
+  /** Local clock (ms) when `serverNow` was received, to extrapolate the server clock from it. */
+  get serverNowAt(): number | undefined {
+    return this.lastServerDateAt;
   }
 
   get requestsMade(): number {
@@ -209,7 +215,10 @@ export class RcClient {
         );
       }
       const date = Date.parse(res.headers.get('date') ?? '');
-      if (Number.isFinite(date)) this.lastServerDate = date;
+      if (Number.isFinite(date)) {
+        this.lastServerDate = date;
+        this.lastServerDateAt = Date.now();
+      }
       this.noteRateLimitHeaders(route, res.headers);
       this.log.debug('rest', { route, status: res.status, ms: this.now() - started });
 

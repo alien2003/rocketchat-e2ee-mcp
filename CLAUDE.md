@@ -52,10 +52,13 @@ src/
   rc-api/            read-only REST client: allowlist + zod schemas (schemas.ts), rate limits, typed errors
   e2ee/              WebCrypto port of apps/meteor/client/lib/e2ee (decrypt only): private-key, room-key,
                      keyring, content, message, file, encoding (Latin-1 / base64), ejson, errors (failure reasons)
-  index/             node:sqlite + FTS5 store (db.ts schema, store.ts upserts), convert.ts, sync.ts
-  mcp/               server.ts (tools, resources, error mapping), operations.ts, format.ts, stdio.ts
+  index/             node:sqlite + FTS5 store (db.ts schema, store.ts upserts + message_events log), convert.ts,
+                     sync.ts, watch.ts (new-message poller, filters, cursors; ADR 0005)
+  mcp/               server.ts (tools, resources, error mapping), operations.ts, format.ts, stdio.ts,
+                     watch.ts (MessageWaiter, wait_for_messages), channel.ts (serve --channel push)
   cli/               main.ts (entry, wires real deps), program.ts (every command; deps injected so tests drive it),
-                     render.ts (text output), doctor.ts, export.ts, output.ts (the only stdout writer)
+                     render.ts (text output), watch.ts (`rc-mcp watch`), doctor.ts, export.ts,
+                     output.ts (the only stdout writer)
 test/
   unit/              offline; the default test layer
   integration/       against the compose stack
@@ -123,6 +126,11 @@ docs/adr/            architecture decision records
   `E2EKey`, `E2ESuggestedKey` and `oldRoomKeys` on all of the user's subscriptions. Pre-reset history is readable
   again only if a member re-shares old keys (`suggestedOldRoomKeys`, used by `src/e2ee/keyring.ts`). The fixture
   generator resets the test users' keys when they already have some, then re-bootstraps fresh tokens.
+- **New-message events.** `upsertMessage` appends to `message_events` whenever it inserts a live message (not
+  older than the room's `updated_cursor`, or the clock, minus `LIVE_MARGIN_MS`), whatever the insert path; a
+  waiter's floor drops anything older than the waiter. Waiters read the log after a cursor; never derive "new"
+  from a sync report, or messages indexed first by another path or process are lost. Keep every message insert
+  going through `upsertMessage`.
 - **node:sqlite upserts must use `INSERT ... ON CONFLICT DO UPDATE`**, never `INSERT OR REPLACE`, for tables with
   triggers. REPLACE deletes the old row without firing the delete trigger (recursive triggers are off), so the
   external-content FTS5 table (`messages_fts`, kept in sync by triggers in `src/index/db.ts`) would keep stale

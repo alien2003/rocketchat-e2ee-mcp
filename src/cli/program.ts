@@ -18,6 +18,51 @@ import { DB_FILENAME } from '../index/db.ts';
 import { toErrorPayload } from '../mcp/server.ts';
 import { VERSION } from '../version.ts';
 import { forCli } from './render.ts';
+import type { WatchFlags } from './watch.ts';
+
+/** `serve` options (structurally the same as `ServeOptions` in mcp/stdio.ts, which serve must load lazily). */
+export interface ServeOptions {
+  channel?: {
+    filter: { rooms?: string[]; from?: string[]; mentions_me?: boolean; contains?: string };
+    intervalMs: number;
+  };
+}
+
+interface ServeFlags {
+  channel?: boolean;
+  channelRoom?: string[];
+  channelFrom?: string[];
+  channelMentionsMe?: boolean;
+  channelContains?: string;
+  channelInterval?: number;
+  channelAllowAnySender?: boolean;
+}
+
+/**
+ * Builds the serve options from the `--channel*` flags. Channel text goes straight into the agent's session, so
+ * the channel must name its senders (`--channel-from`) unless `--channel-allow-any-sender` says otherwise.
+ * Filters without --channel are a usage error.
+ */
+export function serveOptions(flags: ServeFlags): ServeOptions {
+  const filter = {
+    ...(flags.channelRoom ? { rooms: flags.channelRoom } : {}),
+    ...(flags.channelFrom ? { from: flags.channelFrom } : {}),
+    ...(flags.channelMentionsMe ? { mentions_me: true } : {}),
+    ...(flags.channelContains ? { contains: flags.channelContains } : {}),
+  };
+  if (!flags.channel) {
+    if (Object.keys(filter).length || flags.channelInterval || flags.channelAllowAnySender) {
+      throw new InvalidArgumentError('--channel-* options need --channel');
+    }
+    return {};
+  }
+  if (!flags.channelFrom?.length && !flags.channelAllowAnySender) {
+    throw new InvalidArgumentError(
+      '--channel needs --channel-from <user...>: messages are pushed into the agent session, so name the people whose messages may reach it (or pass --channel-allow-any-sender to accept anyone who can write to your rooms)',
+    );
+  }
+  return { channel: { filter, intervalMs: (flags.channelInterval ?? 10) * 1000 } };
+}
 
 export interface Output {
   out(text: string): void;
@@ -37,7 +82,7 @@ export interface CliDeps {
   exit(code: number): never;
   setExitCode(code: number): void;
   /** Runs the MCP server; only `main.ts` provides it. */
-  serve?(app: App): Promise<void>;
+  serve?(app: App, options: ServeOptions): Promise<void>;
   /** Is stdin a terminal (purge asks for confirmation only then). */
   stdinIsTTY?: boolean;
 }
@@ -138,9 +183,24 @@ export function buildProgram(deps: CliDeps): Command {
     // As the default command, serve receives any unknown command word: report it instead of starting the server.
     // Unknown options are collected too, so `rc-mcp serch deploy -n 5` still gets the suggestion.
     .addArgument(new Argument('[unknown...]').argOptional())
+    .option('--channel', 'push new messages into the Claude Code session (Claude Code channels, research preview)')
+    .option('--channel-room <room...>', 'with --channel: only these rooms')
+    .option('--channel-from <user...>', 'with --channel: only messages by these usernames (recommended)')
+    .option('--channel-mentions-me', 'with --channel: only messages mentioning this account, @all or @here')
+    .option('--channel-contains <text>', 'with --channel: only messages containing this text')
+    .option(
+      '--channel-allow-any-sender',
+      'with --channel: push messages from anyone who can write to your rooms (otherwise --channel-from is required)',
+    )
+    .addOption(
+      new Option(
+        '--channel-interval <seconds>',
+        'with --channel: seconds between checks (2-300, default 10)',
+      ).argParser(intOption(2, 300)),
+    )
     .allowUnknownOption()
     .usage('[options]')
-    .action(async (unknown: string[]) => {
+    .action(async (unknown: string[], flags: ServeFlags) => {
       const word = unknown[0];
       if (word !== undefined) {
         const names = program.commands.map((c) => c.name()).filter((n) => n !== 'serve');
@@ -150,9 +210,17 @@ export function buildProgram(deps: CliDeps): Command {
         );
         return deps.exit(1);
       }
+      let options: ServeOptions;
+      try {
+        options = serveOptions(flags);
+      } catch (error) {
+        if (!(error instanceof InvalidArgumentError)) throw error;
+        deps.stderr(`rc-mcp: ${error.message}\nSee \`rc-mcp serve --help\`.\n`);
+        return deps.exit(1);
+      }
       try {
         if (!deps.serve) throw new Error('serve is not available here');
-        await deps.serve(deps.makeApp({ interactive: true }));
+        await deps.serve(deps.makeApp({ interactive: true }), options);
       } catch (error) {
         fatal(error);
       }
@@ -423,6 +491,47 @@ export function buildProgram(deps: CliDeps): Command {
     );
 
   // ------------------------------------------------------------------------------------------- maintenance
+
+  program
+    .command('watch')
+    .description(
+      'wait for new messages and print each as it arrives, one line per message (for scripts and Claude Code Monitor)',
+    )
+    .option('-r, --room <room...>', 'only these rooms (default: all rooms)')
+    .option('-f, --from <user...>', 'only messages by these usernames')
+    .option('-t, --thread <id>', 'only this thread (root id, reply id or thread URL)')
+    .option('--contains <text>', 'only messages containing this text (case-insensitive)')
+    .option('--mentions-me', 'only messages mentioning this account, @all or @here')
+    .option('--include-own', 'also messages sent by this account')
+    .option('--include-system', 'also system messages (joins, topic changes, ...)')
+    .option('--since <date>', 'also print matching messages already sent since this ISO date/time')
+    .option('--cursor <cursor>', 'continue after a previous run (the cursor it printed on stderr or in --json lines)')
+    .addOption(new Option('-n, --count <n>', 'exit after n messages').argParser(positiveInt))
+    .addOption(
+      new Option(
+        '--timeout <seconds>',
+        'stop after this many seconds (exit status 3 if nothing was printed)',
+      ).argParser(positiveInt),
+    )
+    .addOption(
+      new Option('--interval <seconds>', 'seconds between checks (2-300, default 10)').argParser(intOption(2, 300)),
+    )
+    .option('--json', 'one JSON object per line (the message as in wait_for_messages, plus `cursor`)')
+    .action((opts: WatchFlags) =>
+      withApp(async (app, io) => {
+        const { runWatch } = await import('./watch.ts');
+        const stop = new AbortController();
+        const onSignal = () => stop.abort();
+        process.once('SIGINT', onSignal);
+        process.once('SIGTERM', onSignal);
+        try {
+          deps.setExitCode(await runWatch(app, io, opts, deps.stderr, stop.signal));
+        } finally {
+          process.off('SIGINT', onSignal);
+          process.off('SIGTERM', onSignal);
+        }
+      }),
+    );
 
   program
     .command('doctor')

@@ -147,7 +147,9 @@ export class Syncer {
   }
 
   private async ingest(messages: Message[], keyring: RoomKeyring | undefined, report: SyncReport): Promise<void> {
-    const converted = await Promise.all(messages.map((m) => convertMessage(m, keyring)));
+    // Oldest first, so the new-message event log (insertion order) is chronological within a batch.
+    const ordered = [...messages].sort((a, b) => a.ts.localeCompare(b.ts));
+    const converted = await Promise.all(ordered.map((m) => convertMessage(m, keyring)));
     this.store.transaction(() => {
       for (const { record, deleted } of converted) {
         if (deleted) {
@@ -307,6 +309,36 @@ export class Syncer {
       }
     }
     return reports;
+  }
+
+  /**
+   * Retries the room's stored undecryptable messages when its keyring changed (e.g. after `refreshRooms` saw a
+   * newly shared key). Local work only. Returns how many became readable.
+   */
+  async retryPending(rid: string): Promise<number> {
+    if (!this.store.pendingUndecryptable(rid).length) return 0;
+    let keyring: RoomKeyring | undefined;
+    try {
+      keyring = await this.keyringFor(rid);
+    } catch (error) {
+      if (!(error instanceof E2eeError)) throw error;
+    }
+    const report = this.emptyReport(rid);
+    await this.retryUndecryptable(rid, keyring, report);
+    return report.updated;
+  }
+
+  private emptyReport(rid: string): SyncReport {
+    return {
+      rid,
+      room: this.store.getRoom(rid)?.displayName ?? rid,
+      inserted: 0,
+      updated: 0,
+      deleted: 0,
+      undecryptable: 0,
+      backfillComplete: false,
+      fullResync: false,
+    };
   }
 
   /**

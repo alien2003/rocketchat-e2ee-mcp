@@ -12,7 +12,7 @@ import { createLogger } from '../logger.ts';
 const log = createLogger({ name: 'index' });
 
 export const DB_FILENAME = 'index.sqlite';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const MIGRATIONS: Record<number, string> = {
   1: `
@@ -83,6 +83,22 @@ const MIGRATIONS: Record<number, string> = {
       INSERT INTO messages_fts (messages_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
       INSERT INTO messages_fts (rowid, search_text) VALUES (new.rowid, new.search_text);
     END;
+  `,
+  // v2: append-only log of new (and newly decrypted) messages for watchers (ADR 0005). AUTOINCREMENT keeps
+  // sequence numbers monotonic and never reused, so a cursor stays valid across processes sharing the index;
+  // event_log_id identifies this log in cursors (a purged or in-memory index gets a new one). `backlog` rows
+  // belong to one waiter (`scope`): messages sent before it started that it asked for with `since`.
+  2: `
+    CREATE TABLE message_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      rid TEXT NOT NULL,
+      at TEXT NOT NULL,
+      scope TEXT
+    );
+    CREATE INDEX message_events_message ON message_events (message_id);
+    INSERT INTO meta (key, value) VALUES ('event_log_id', lower(hex(randomblob(8))));
   `,
 };
 

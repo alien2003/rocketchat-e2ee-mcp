@@ -70,6 +70,17 @@ export interface SyncState {
   lastSyncAt: string | null;
 }
 
+export type MessageEventKind = 'new' | 'decrypted' | 'backlog';
+
+export interface MessageEvent {
+  seq: number;
+  kind: MessageEventKind;
+  message: MessageRecord;
+}
+
+/** How far a newly inserted message may be older than its room's watermark and still count as new. */
+export const LIVE_MARGIN_MS = 120_000;
+
 export interface SearchFilters {
   rids?: string[];
   usernames?: string[];
@@ -176,7 +187,9 @@ export class IndexStore {
   }
 
   transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN');
+    // IMMEDIATE: take the write lock up front, so a second process sharing the index waits (busy_timeout)
+    // instead of failing when a deferred transaction has to upgrade to a writer.
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const out = fn();
       this.db.exec('COMMIT');
@@ -290,7 +303,7 @@ export class IndexStore {
     });
   }
 
-  /** Returns 'inserted' | 'updated' | 'unchanged'. */
+  /** Returns 'inserted' | 'updated' | 'unchanged'. Inserting a live message appends a `new` event (ADR 0005). */
   upsertMessage(m: MessageRecord): 'inserted' | 'updated' | 'unchanged' {
     const existing = this.db
       .prepare('SELECT updated_at, text, decryption_state FROM messages WHERE id = ?')
@@ -343,12 +356,132 @@ export class IndexStore {
         searchText,
         m.decryption.state === 'undecryptable' && m.raw !== undefined ? JSON.stringify(m.raw) : null,
       );
-    if (!existing) return 'inserted';
+    if (!existing) {
+      if (this.isLive(m) && !this.hasEvent(m.id, 'new')) this.recordEvent('new', m);
+      return 'inserted';
+    }
+    if (existing.decryption_state === 'undecryptable' && m.decryption.state === 'decrypted') {
+      this.recordEvent('decrypted', m);
+    }
     const changed =
       existing.updated_at !== m.updatedAt ||
       existing.text !== m.text ||
       existing.decryption_state !== m.decryption.state;
     return changed ? 'updated' : 'unchanged';
+  }
+
+  /**
+   * A newly inserted message counts as "new" (an event for watchers) when it is not older than its room's sync
+   * watermark (or, for a room without one, the local clock) minus a margin for late commits. This holds whichever
+   * path inserted it (incremental sync, backfill, a message fetched by id): old history is never live, and each
+   * waiter's floor drops what is older than the waiter itself.
+   */
+  private isLive(m: MessageRecord): boolean {
+    const row = this.db.prepare('SELECT updated_cursor FROM sync_state WHERE rid = ?').get(m.rid) as Row | undefined;
+    const cursor = row?.updated_cursor;
+    const base = typeof cursor === 'number' ? cursor : Date.now();
+    const ts = Date.parse(m.ts);
+    return Number.isFinite(ts) && ts >= base - LIVE_MARGIN_MS;
+  }
+
+  private hasEvent(messageId: string, kind: MessageEventKind, afterSeq = 0): boolean {
+    return Boolean(
+      this.db
+        .prepare('SELECT 1 FROM message_events WHERE message_id = ? AND kind = ? AND seq > ? LIMIT 1')
+        .get(messageId, kind, afterSeq),
+    );
+  }
+
+  private recordEvent(kind: MessageEventKind, m: { id: string; rid: string }, scope: string | null = null): void {
+    this.db
+      .prepare('INSERT INTO message_events (kind, message_id, rid, at, scope) VALUES (?, ?, ?, ?, ?)')
+      .run(kind, m.id, m.rid, new Date().toISOString(), scope);
+  }
+
+  /** Identity of this event log (cursors from another index, a purged one or another process's memory differ). */
+  eventLogId(): string {
+    const r = this.db.prepare("SELECT value FROM meta WHERE key = 'event_log_id'").get() as Row | undefined;
+    return String(r?.value ?? '0');
+  }
+
+  /** Lowest event sequence number still kept (older ones were pruned); 0 when the log is empty. */
+  minEventSeq(): number {
+    const r = this.db.prepare('SELECT MIN(seq) AS seq FROM message_events').get() as Row | undefined;
+    return Number(r?.seq ?? 0);
+  }
+
+  /**
+   * Appends `backlog` events for one waiter (`scope`), oldest first: matching messages sent before it started.
+   * Messages that already have a `new` event after `afterSeq` are skipped (the waiter gets them from that event).
+   */
+  appendBacklog(scope: string, messages: MessageRecord[], afterSeq: number): number {
+    let added = 0;
+    this.transaction(() => {
+      for (const m of messages) {
+        if (this.hasEvent(m.id, 'new', afterSeq)) continue;
+        this.recordEvent('backlog', m, scope);
+        added++;
+      }
+    });
+    return added;
+  }
+
+  /** Highest event sequence number so far (0 when none): "now" for a watcher that starts without a cursor. */
+  maxEventSeq(): number {
+    const r = this.db.prepare('SELECT MAX(seq) AS seq FROM message_events').get() as Row | undefined;
+    return Number(r?.seq ?? 0);
+  }
+
+  /**
+   * Events after `seq`, oldest first, joined with their message (events of deleted messages are skipped).
+   * `backlog` events are returned only to their own `scope`. `lastSeq` is the last event examined, joined or not.
+   */
+  eventsAfter(seq: number, scope: string, limit = 500): { events: MessageEvent[]; lastSeq: number; examined: number } {
+    const raw = this.db
+      .prepare(
+        `SELECT e.seq AS event_seq, e.kind AS event_kind, e.scope AS event_scope, m.id AS present, m.*
+         FROM message_events e LEFT JOIN messages m ON m.id = e.message_id
+         WHERE e.seq > ? ORDER BY e.seq LIMIT ?`,
+      )
+      .all(seq, limit) as Row[];
+    const events: MessageEvent[] = [];
+    for (const r of raw) {
+      if (r.present === null || r.present === undefined) continue;
+      if (r.event_kind === 'backlog' && r.event_scope !== scope) continue;
+      events.push({ seq: Number(r.event_seq), kind: String(r.event_kind) as MessageEventKind, message: toMessage(r) });
+    }
+    return { events, lastSeq: raw.length ? Number(raw[raw.length - 1]?.event_seq) : seq, examined: raw.length };
+  }
+
+  /**
+   * Messages at or after `since` in the given rooms (all rooms when omitted), oldest first (ts, then id), after
+   * the keyset position `after` when given: page with the last row of the previous page.
+   */
+  messagesSince(
+    since: string,
+    rids: string[] | undefined,
+    after: { ts: string; id: string } | undefined,
+    limit = 500,
+  ): MessageRecord[] {
+    const params: SQLInputValue[] = [since];
+    let where = 'ts >= ?';
+    if (rids) {
+      where += ` AND rid IN (${rids.map(() => '?').join(', ') || 'NULL'})`;
+      params.push(...rids);
+    }
+    if (after) {
+      where += ' AND (ts > ? OR (ts = ? AND id > ?))';
+      params.push(after.ts, after.ts, after.id);
+    }
+    params.push(limit);
+    return (
+      this.db.prepare(`SELECT * FROM messages WHERE ${where} ORDER BY ts ASC, id ASC LIMIT ?`).all(...params) as Row[]
+    ).map(toMessage);
+  }
+
+  /** Drops old events (keeps the newest `keep`); cursors below the remaining range simply see fewer events. */
+  pruneEvents(keep = 20_000): void {
+    this.db.prepare('DELETE FROM message_events WHERE seq <= (SELECT MAX(seq) FROM message_events) - ?').run(keep);
   }
 
   /** Undecryptable messages of a room with their raw encrypted documents (for retry when keys change). */

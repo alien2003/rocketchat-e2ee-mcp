@@ -5,6 +5,7 @@
  *   rc-mcp [serve]                  MCP server over stdio (default)
  *   rc-mcp rooms|messages|thread|message|search|sync|file|user
  *                                   the MCP tools as commands (text output, or --json for the tool payload)
+ *   rc-mcp watch                    new messages as they arrive, one line each (scripts, Claude Code Monitor)
  *   rc-mcp doctor                   connectivity, token, E2EE key state, unreadable rooms
  *   rc-mcp export <room>            room or thread to Markdown
  *   rc-mcp purge                    delete the local index
@@ -41,7 +42,7 @@ const program = buildProgram({
   setExitCode: (code) => {
     process.exitCode = code;
   },
-  serve: async (app) => (await import('../mcp/stdio.ts')).serveStdio(app),
+  serve: async (app, options) => (await import('../mcp/stdio.ts')).serveStdio(app, options),
   stdinIsTTY: Boolean(process.stdin.isTTY),
 });
 

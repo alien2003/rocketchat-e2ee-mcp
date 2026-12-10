@@ -8,6 +8,7 @@ import { E2eeSession } from './e2ee/session.ts';
 import { openDatabase } from './index/db.ts';
 import { IndexStore } from './index/store.ts';
 import { Syncer } from './index/sync.ts';
+import { Watcher } from './index/watch.ts';
 import { createLogger } from './logger.ts';
 import { RcClient } from './rc-api/client.ts';
 import { RcApiError } from './rc-api/errors.ts';
@@ -16,7 +17,8 @@ import type { EndpointResponse } from './rc-api/schemas.ts';
 const log = createLogger({ name: 'app' });
 
 /** The REST surface the app needs; RcClient implements it, tests substitute a fake. */
-export type RcApi = Pick<RcClient, 'get' | 'serverNow' | 'download' | 'serverInfo'>;
+export type RcApi = Pick<RcClient, 'get' | 'serverNow' | 'download' | 'serverInfo'> &
+  Partial<Pick<RcClient, 'serverNowAt'>>;
 
 /** After a connectivity failure, read paths skip network work for this long and serve the local index. */
 const CIRCUIT_MS = 30_000;
@@ -52,6 +54,7 @@ export class App {
   private mePromise: Promise<EndpointResponse<'me'>> | undefined;
   private syncerPromise: Promise<Syncer> | undefined;
   private refreshPromise: Promise<void> | undefined;
+  private watcherInstance: Watcher | undefined;
   private readonly pageSize: number | undefined;
   private ownRoomsRefreshedAt = 0;
   private failureAt = 0;
@@ -156,6 +159,28 @@ export class App {
         throw error;
       });
     return this.syncerPromise;
+  }
+
+  /**
+   * Best estimate of the server's current time: the last `Date` header plus the time elapsed locally since it was
+   * received (a lower bound of the true server time; the header has 1 s precision). Local clock when unknown.
+   */
+  serverTime(): number {
+    const at = this.client.serverNowAt;
+    const server = this.client.serverNow;
+    if (server === undefined) return Date.now();
+    return at === undefined ? server : server + Math.max(0, Date.now() - at);
+  }
+
+  /** The shared new-message poller (one per App, so concurrent waiters share REST calls). */
+  watcher(): Watcher {
+    this.watcherInstance ??= new Watcher({
+      client: this.client,
+      store: this.store,
+      syncer: () => this.syncer(),
+      serverTime: () => this.serverTime(),
+    });
+    return this.watcherInstance;
   }
 
   /** Refreshes the room list (2 REST calls) unless done within `maxAgeMs`; concurrent callers share one refresh. */

@@ -9,6 +9,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Waiting for new messages ([ADR 0005](docs/adr/0005-watching-for-new-messages.md)), so an agent can wait for a
+  reply, credentials or a mention and react when it arrives:
+  - the `wait_for_messages` tool blocks until matching messages arrive (filters: rooms, authors, thread, text,
+    mentions; `since` for answers that came earlier) and returns a `cursor` to continue without missing or
+    repeating anything; it sends progress notifications while waiting and can be cancelled;
+  - `rc-mcp watch` prints one line per new message (`--json` lines carry the cursor), for scripts and Claude
+    Code's Monitor tool; `--count`, `--timeout` (exit status 3 when nothing arrived) and `--cursor`;
+  - `rc-mcp serve --channel` pushes new messages into a running Claude Code session through Claude Code channels
+    (research preview). It requires `--channel-from` (or `--channel-allow-any-sender`) and also takes
+    `--channel-room`, `--channel-mentions-me` and `--channel-contains`.
+
+  It polls with read-only calls Rocket.Chat already allowed: an idle check is one `rooms.get?updatedSince=`
+  request, a room with news adds one `chat.syncMessages`. New messages are recorded in the index
+  (`message_events`), so one indexed by another command or process is still delivered.
+
 - Every MCP tool is now also a CLI command, so agents with a shell can read Rocket.Chat without an MCP connection:
   `rc-mcp rooms`, `messages`, `thread`, `message`, `file` and `user`, next to the existing `search` and `sync`.
   They take the same options as the tools. Their default output is compact text: every message line carries its
@@ -28,6 +43,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A Claude Code skill, `skills/rocketchat/SKILL.md`, that teaches Claude to use the CLI. It ships in the npm package.
 
 ### Changed
+
+- The index schema is now version 2 (adds `message_events`); it is migrated on first use. Older rc-mcp versions
+  refuse a version 2 index (`rc-mcp purge` and re-sync).
+- Messages fetched in one sync batch are stored oldest first.
 
 - The time of the last room-list refresh and of the last sync of all rooms is stored in the index instead of in
   memory. Consecutive CLI commands and a running `rc-mcp serve` share it, so they no longer each refresh the room

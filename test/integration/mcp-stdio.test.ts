@@ -54,9 +54,9 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 }
 
 describe('rc-mcp serve over stdio (real process, real Rocket.Chat)', () => {
-  it('lists the 8 tools', async () => {
+  it('lists the 9 tools', async () => {
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(8);
+    expect(tools).toHaveLength(9);
   });
 
   it('list_rooms -> sync -> get_messages returns decrypted text', async () => {

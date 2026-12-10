@@ -163,6 +163,7 @@ describe('CLI: command surface', () => {
         'sync',
         'thread',
         'user',
+        'watch',
       ].sort(),
     );
   });
@@ -482,6 +483,16 @@ describe('CLI: files', () => {
 });
 
 describe('CLI: errors', () => {
+  it('serve --channel must name its senders (or allow anyone explicitly); --channel-* need --channel', async () => {
+    const ungated = await cli(['serve', '--channel']);
+    expect(ungated.exitCode).toBe(1);
+    expect(ungated.stderr).toContain('--channel needs --channel-from');
+    const orphan = await cli(['serve', '--channel-from', 'bob']);
+    expect(orphan.exitCode).toBe(1);
+    expect(orphan.stderr).toContain('--channel-* options need --channel');
+    expect(orphan.stderr).not.toContain('internal');
+  });
+
   it('report the message, the error code and a hint phrased for the CLI; exit code 1', async () => {
     const { exitCode, stderr, stdout } = await cli(['messages', 'no-such-room']);
     expect(exitCode).toBe(1);

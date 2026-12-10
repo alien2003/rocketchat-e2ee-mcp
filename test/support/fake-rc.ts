@@ -43,6 +43,8 @@ export class FakeRc {
   calls: { endpoint: string; params: QueryParams }[] = [];
   /** Simulates Rocket.Chat being unreachable. */
   down = false;
+  /** Room `_updatedAt` (ms) as seen by `rooms.get?updatedSince`: bumped when a message appears or is deleted. */
+  readonly roomUpdatedAt = new Map<string, number>();
 
   constructor(dir: string, who: Who = 'alice') {
     this.dir = dir;
@@ -87,9 +89,12 @@ export class FakeRc {
   reveal(ids: string[]): void {
     for (const id of ids) {
       this.hidden.delete(id);
-      for (const list of this.messages.values()) {
+      for (const [rid, list] of this.messages) {
         const m = list.find((x) => x._id === id);
-        if (m) m._updatedAt = new Date(this.clock).toISOString();
+        if (m) {
+          m._updatedAt = new Date(this.clock).toISOString();
+          this.roomUpdatedAt.set(rid, this.clock);
+        }
       }
     }
   }
@@ -100,6 +105,7 @@ export class FakeRc {
       if (idx >= 0) {
         list.splice(idx, 1);
         this.deleted.push({ _id: id, rid, _deletedAt: new Date(this.clock).toISOString() });
+        this.roomUpdatedAt.set(rid, this.clock);
       }
     }
   }
@@ -144,10 +150,20 @@ export class FakeRc {
       }
       case 'rooms.get': {
         const rooms = (['group', 'dm'] as const)
-          .map((k) => this.tryRest(`${k}.rooms.info.json`)?.room)
-          .filter(Boolean)
-          .map((r) => ({ ...(r as object), _updatedAt: new Date(this.clock).toISOString() }));
-        return { update: rooms, remove: [] };
+          .map((k) => this.tryRest(`${k}.rooms.info.json`)?.room as { _id: string } | undefined)
+          .filter((r): r is { _id: string } => Boolean(r));
+        if (p.updatedSince === undefined) {
+          // Full list: every room looks freshly updated (existing sync tests rely on that).
+          return { update: rooms.map((r) => ({ ...r, _updatedAt: new Date(this.clock).toISOString() })), remove: [] };
+        }
+        // 8.9.0: rooms of the user's subscriptions whose _updatedAt is after updatedSince.
+        const since = Date.parse(String(p.updatedSince));
+        return {
+          update: rooms
+            .filter((r) => (this.roomUpdatedAt.get(r._id) ?? 0) > since)
+            .map((r) => ({ ...r, _updatedAt: new Date(this.roomUpdatedAt.get(r._id) ?? 0).toISOString() })),
+          remove: [],
+        };
       }
       case 'rooms.info': {
         const kind = p.roomId === this.expected.rooms.dm.rid ? 'dm' : 'group';

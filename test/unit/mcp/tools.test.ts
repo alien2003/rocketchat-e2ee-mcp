@@ -50,11 +50,21 @@ const msg = (rc: FakeRc, label: string) => {
 };
 
 describe('MCP tools', () => {
-  it('exposes 8 read-only tools with descriptions and schemas', async () => {
+  it('exposes 9 read-only tools with descriptions and schemas', async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ['get_file', 'get_message', 'get_messages', 'get_thread', 'get_user', 'list_rooms', 'search', 'sync'].sort(),
+      [
+        'get_file',
+        'get_message',
+        'get_messages',
+        'get_thread',
+        'get_user',
+        'list_rooms',
+        'search',
+        'sync',
+        'wait_for_messages',
+      ].sort(),
     );
     for (const t of tools) {
       expect(t.annotations?.readOnlyHint, t.name).toBe(true);

@@ -50,15 +50,15 @@
     "test": "vitest run --project unit"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "commander": "^15.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "commander": "^15.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.3",
-    "@playwright/test": "1.64.1",
-    "@types/node": "^24.19.2",
-    "typescript": "7.0.2",
-    "vitest": "5.0.5"
+    "@biomejs/biome": "2.6.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "^24.19.5",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
   }
 }
